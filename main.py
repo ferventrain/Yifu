@@ -1391,6 +1391,12 @@ def main():
     sample_dir = Path(args.sample_dir)
     print_pipeline_banner(sample_dir, config_path)
 
+    # 子进程模块（ANTs_registration 等）直接读 --config 的文件路径，吃不下
+    # 部分覆盖块（config_1.json 没有 input 段会 KeyError）：把合并后的有效
+    # 配置落盘，统一把这份文件传给子进程
+    effective_config_path = sample_dir / "_effective_config.json"
+    effective_config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
     # config-level skip flags work like their CLI extra-arg counterparts, so
     # partial run-configs (config_1.json...) can skip stages from the board's
     # one-click start without command-line access
@@ -1559,7 +1565,7 @@ def _run_pipeline(args, cfg, config_path, sample_dir):
         sys.exit(1)
     if not args.skip_registration:
         warped_label_dir, warped_label_zarr = ensure_registration_outputs(
-            sample_dir, signal_ch, reg_ch, reg_cfg, zarr_cfg, config_path,
+            sample_dir, signal_ch, reg_ch, reg_cfg, zarr_cfg, effective_config_path,
         )
         if use_hemisphere_label:
             hemisphere_label_zarr = sample_dir / "atlas_label_hemisphere.zarr"
