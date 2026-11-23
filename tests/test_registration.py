@@ -425,3 +425,45 @@ class TestOrientationPreflight:
             (tmp_path / "qc" / "orientation_check.json").read_text(encoding="utf-8")
         )
         assert report["source"] == "config"
+
+
+class TestIntensityClip:
+    def test_clip_caps_bright_blobs_and_keeps_geometry(self):
+        pytest.importorskip("ants")
+        import ants
+        import numpy as np
+
+        from pipeline_modules.registration.ANTs_registration import (
+            clip_image_intensity,
+        )
+
+        rng = np.random.default_rng(0)
+        arr = rng.uniform(0, 40, (6, 7, 5)).astype("float32")
+        arr[2, 3, 1] = 4000.0  # bright tracer blob
+        img = ants.from_numpy(
+            arr, spacing=(0.5, 0.6, 0.7), origin=(1.0, 2.0, 3.0)
+        )
+
+        out = clip_image_intensity(img, 100.0)
+
+        out_arr = np.asarray(out.numpy())
+        assert out_arr.max() == pytest.approx(100.0)
+        assert out_arr[2, 3, 1] == pytest.approx(100.0)
+        # dim voxels are untouched
+        np.testing.assert_allclose(
+            out_arr[out_arr < 100.0], arr[out_arr < 100.0], rtol=1e-6
+        )
+        # grid metadata survives so the transforms stay on the same physical frame
+        assert out.spacing == img.spacing
+        assert out.origin == img.origin
+
+    def test_intensity_clip_config_validation(self):
+        """Config parsing: None default, positive float accepted, <=0 rejected."""
+        from pipeline_modules.registration.ANTs_registration import (
+            _parse_intensity_clip,
+        )
+
+        assert _parse_intensity_clip({}) is None
+        assert _parse_intensity_clip({"intensity_clip": 100}) == 100.0
+        with pytest.raises(ValueError):
+            _parse_intensity_clip({"intensity_clip": 0})

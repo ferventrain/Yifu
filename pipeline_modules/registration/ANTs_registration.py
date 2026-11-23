@@ -92,6 +92,29 @@ def _ants_image_read(path):
     return ants.image_read(path_str)
 
 
+def clip_image_intensity(img, limit: float):
+    """Cap image intensities at ``limit`` in place-preserving fashion.
+
+    Sparse-tracer samples carry a few thousand-bright blobs that dominate the
+    MI metric; np.clip(volume, 0, limit) flattens them so SyN follows anatomy
+    instead of the signal (validated recipe: clip 100).
+    """
+    arr = np.clip(np.asarray(img.numpy(), dtype=np.float32), 0.0, limit)
+    return ants.from_numpy(
+        arr, spacing=img.spacing, origin=img.origin, direction=img.direction
+    )
+
+
+def _parse_intensity_clip(registration_config: dict) -> float | None:
+    limit = registration_config.get("intensity_clip")
+    if limit is None:
+        return None
+    limit = float(limit)
+    if limit <= 0:
+        raise ValueError(f"registration.intensity_clip must be > 0, got {limit}")
+    return limit
+
+
 def n4_bias_correct_masked(volume_xyz: np.ndarray, mask_xyz: np.ndarray, spacing_xyz) -> np.ndarray:
     """Mask-constrained N4 bias correction via SimpleITK.
 
@@ -337,6 +360,12 @@ class BidirectionalRegistration:
         # Restrict the affine/SyN metric to the halo brain_mask.nii.gz so the
         # scattering halo cannot pull the deformation (opt-in via config).
         self.mask_registration = bool(registration_config.get("mask_registration", False))
+        # Cap sample intensities before registration (sparse-tracer recipe:
+        # bright brainstem blobs dominate the MI metric and misalign SyN;
+        # np.clip(volume, 0, 100) flattens them). None = no clipping.
+        self.intensity_clip = _parse_intensity_clip(registration_config)
+        if self.intensity_clip is not None:
+            logger.info("Registration intensity clip at %s", self.intensity_clip)
         logger.info(
             "SyN deformation params: grad_step=%s, syn_iterations=%s, syn_metric=%s, histogram_matching=%s",
             self.grad_step,
@@ -386,6 +415,9 @@ class BidirectionalRegistration:
         identity_direction = np.eye(3)
         self.register_image.set_direction(identity_direction)
         logger.info("Forced register image direction matrix to identity (no flipping)")
+
+        if self.intensity_clip is not None:
+            self.register_image = clip_image_intensity(self.register_image, self.intensity_clip)
         
         # Density Config
         self.density_cfg_path = density_cfg_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Region_Csv_Rev2_updated.CSV')
