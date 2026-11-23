@@ -406,7 +406,7 @@ def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, ha
             f'--output_nii "{reg_nifti_path}" '
             f'--input_resolution_xyz "{input_str}" '
             f'--target_resolution_xyz "{target_str}"'
-            f"{halo_flag}{brain_flag}"
+            f" --overwrite{halo_flag}{brain_flag}"
         )
         desc = "1.1 Downsample registration channel (from coarse Zarr)"
         source_input, payload = reg_downsampled_zarr, _brain_payload({
@@ -423,7 +423,7 @@ def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, ha
             f'--output_nii "{reg_nifti_path}" '
             f'--input_resolution_xyz "{input_str}" '
             f'--target_resolution_xyz "{target_str}"'
-            f"{halo_flag}{brain_flag}"
+            f" --overwrite{halo_flag}{brain_flag}"
         )
         desc = "1.1 Downsample registration channel (from Zarr)"
         source_input, payload = reg_zarr_path, _brain_payload({

@@ -226,6 +226,7 @@ def convert_zarr_to_registration_nii(
     halo_mask: bool = True,
     brain_mask_zarr: str | Path | None = None,
     brain_mask_erode: int = 1,
+    overwrite: bool = False,
 ) -> dict:
     """Rescale a Zarr volume to the target isotropic spacing and write a NIfTI.
 
@@ -250,7 +251,7 @@ def convert_zarr_to_registration_nii(
     output_path = Path(output_nii)
     if not input_path.exists():
         raise FileNotFoundError(f"Input Zarr not found: {input_path}")
-    if output_path.exists():
+    if output_path.exists() and not overwrite:
         raise FileExistsError(f"Output NIfTI already exists: {output_path}")
 
     array = open_zarr_array(input_path, dataset_name=dataset_name)
@@ -393,6 +394,12 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Voxels eroded off the external brain-mask boundary (default 1)",
     )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace an existing output NIfTI (main.py passes this when it "
+        "has already decided the volume must be rebuilt)",
+    )
     parser.add_argument("--json_logs", action="store_true", help="Emit NDJSON log records to stderr")
     return parser
 
@@ -415,6 +422,7 @@ def main() -> int:
         halo_mask=args.halo_mask,
         brain_mask_zarr=args.brain_mask,
         brain_mask_erode=args.brain_mask_erode,
+        overwrite=args.overwrite,
     )
     write_run_manifest(
         Path(args.output_nii).parent,
@@ -429,6 +437,7 @@ def main() -> int:
             "halo_mask": args.halo_mask,
             "brain_mask": args.brain_mask,
             "brain_mask_erode": args.brain_mask_erode,
+            "overwrite": args.overwrite,
         },
         outputs=[Path(args.output_nii)],
         started_at=started_at,

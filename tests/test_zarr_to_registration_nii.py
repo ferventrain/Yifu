@@ -144,3 +144,25 @@ def test_convert_rejects_missing_input_and_existing_output(tmp_path):
             input_resolution_xyz=(12.0, 12.0, 16.0),
             target_resolution_xyz=(24.0, 24.0, 32.0),
         )
+
+
+def test_convert_overwrite_replaces_existing_output(tmp_path):
+    volume = _smooth_volume((8, 16, 16))
+    input_zarr = tmp_path / "in.zarr"
+    _write_input_zarr(input_zarr, volume)
+    output_nii = tmp_path / "volume.nii.gz"
+    res = dict(input_resolution_xyz=(12.0, 12.0, 16.0), target_resolution_xyz=(24.0, 24.0, 32.0))
+
+    convert_zarr_to_registration_nii(input_zarr, output_nii, **res)
+    first_mtime = output_nii.stat().st_mtime_ns
+    with pytest.raises(FileExistsError):
+        convert_zarr_to_registration_nii(input_zarr, output_nii, **res)
+
+    result = convert_zarr_to_registration_nii(input_zarr, output_nii, overwrite=True, **res)
+
+    assert result["output_nii"] == str(output_nii)
+    assert output_nii.stat().st_mtime_ns != first_mtime
+    # a changed input lands in the replaced file
+    _write_input_zarr(input_zarr, np.zeros_like(volume))
+    convert_zarr_to_registration_nii(input_zarr, output_nii, overwrite=True, **res)
+    assert np.asarray(nib.load(output_nii).dataobj).max() == 0
