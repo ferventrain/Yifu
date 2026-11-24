@@ -24,7 +24,10 @@ The tool intentionally avoids re-running registration. Two spaces:
   resampling a fine atlas grid -- full native resolution (e.g. 1.8/1.8/2.0 um)
   at a fraction of the memory and time. The projection direction is the
   native AP axis within the band, a first-order approximation of the
-  atlas-orthogonal camera.
+  atlas-orthogonal camera. ``--zarr`` may point at an Imaris ``.ims`` file:
+  the signal is then streamed straight from that file's pyramid level
+  (``--ims-level``, default 0 = full resolution, no L0 zarr needed), clipped
+  to the registered grid from ``original_shape.json``.
 
 Sample Zarr convention (same as the rest of the repo): arrays are ``(z, y, x)``
 with z = DV (the TIFF stack axis), y = AP, x = ML. A coronal MIP therefore has
@@ -167,6 +170,81 @@ def resolve_voxel_xyz_um(
         DEFAULT_VOXEL_XYZ_UM,
     )
     return DEFAULT_VOXEL_XYZ_UM, "default"
+
+
+# ---------------------------------------------------------------------------
+# Imaris (.ims) signal sources -- full L0 resolution without an L0 zarr
+# ---------------------------------------------------------------------------
+
+
+class ImsLevelView:
+    """Read-only lazy view of one IMS pyramid level clipped to the registered grid.
+
+    ``band_mip_per_pixel`` only touches ``.shape``/``.dtype`` and slicing, so an
+    h5py dataset can serve as the signal array directly -- except that the IMS
+    level is padded up to chunk multiples while the registration transforms
+    (and the upsampled label zarr) live on the smaller ``original_shape`` grid:
+    expose the registered shape and forward slices untouched.
+    """
+
+    def __init__(self, dataset, shape_zyx):
+        self._ds = dataset
+        self.shape = tuple(int(v) for v in shape_zyx)
+        self.dtype = dataset.dtype
+        self.ndim = 3
+
+    def __getitem__(self, key):
+        return self._ds[key]
+
+
+def open_ims_signal(
+    path: str | Path,
+    *,
+    resolution_level: int = 0,
+    channel: int = 0,
+    timepoint: int = 0,
+    hdf_cache_mb: int = 1024,
+):
+    """Open one IMS channel as ``(h5py_dataset, info, file_handle)``.
+
+    The caller owns the handle and must close it. An exclusive HDF5 chunk
+    cache is configured: the L0 data is gzip-compressed and a shared default
+    cache re-decompresses the same chunks on every tile.
+    """
+    import h5py
+
+    from pipeline_modules.qc.ims_io import resolve_ims_dataset
+
+    handle = h5py.File(
+        str(path), "r",
+        rdcc_nbytes=max(int(hdf_cache_mb), 64) * 1024 * 1024, rdcc_nslots=52000,
+    )
+    try:
+        dataset, info = resolve_ims_dataset(
+            handle, resolution_level=resolution_level, channel=channel, timepoint=timepoint
+        )
+    except Exception:
+        handle.close()
+        raise
+    return dataset, info, handle
+
+
+def registered_grid_shape_zyx(sample_dir: str | Path, level_shape_zyx) -> tuple[int, int, int]:
+    """Grid the registration transforms refer to, for an IMS pyramid level.
+
+    ``original_shape.json`` (written next to the registration NIfTI) when it
+    fits inside the level, else the level shape itself: the IMS pyramid pads
+    the last block up to chunk multiples, and the two grids share index 0.
+    """
+    path = Path(sample_dir) / "original_shape.json"
+    if path.exists():
+        try:
+            shape = tuple(int(v) for v in json.loads(path.read_text(encoding="utf-8"))["original_shape"])
+        except (OSError, ValueError, KeyError):
+            shape = None
+        if shape and len(shape) == 3 and all(0 < s <= n for s, n in zip(shape, level_shape_zyx)):
+            return shape
+    return tuple(int(v) for v in level_shape_zyx)
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +585,41 @@ def _max_pool(image: np.ndarray, factor: int) -> np.ndarray:
     rows, cols = rows - rows % factor, cols - cols % factor
     trimmed = image[:rows, :cols]
     return trimmed.reshape(rows // factor, factor, cols // factor, factor).max(axis=(1, 3))
+
+
+def stretch_dv_to_isotropic(
+    mip: np.ndarray, vox_dv_um: float, vox_ml_um: float, *, slab_cols: int = 2048
+) -> np.ndarray:
+    """Resample the DV (row) axis so rows and columns are ``vox_ml_um`` apart.
+
+    For a native-grid band MIP drawn one-pixel-per-voxel with anisotropic
+    voxels (e.g. 0.71 x 0.71 x 2.0 um), the DV axis comes out squashed by
+    ``vox_dv / vox_ml``. Linear interpolation, no pooling: column samples are
+    untouched and the physical DV extent is preserved
+    (``n_rows * vox_dv == n_new * vox_ml``). Columns run in slabs to bound
+    memory; slab coordinates are relative to the slab.
+    """
+    from scipy import ndimage as ndi
+
+    vox_dv_um, vox_ml_um = float(vox_dv_um), float(vox_ml_um)
+    if vox_dv_um <= 0 or vox_ml_um <= 0:
+        raise ValueError(f"voxel sizes must be positive, got dv={vox_dv_um}, ml={vox_ml_um}")
+    n_new = int(round(mip.shape[0] * vox_dv_um / vox_ml_um))
+    # output pixel i spans source rows [i*r - 0.5, (i+1)*r - 0.5], r = ml/dv,
+    # so its centre is i*r - 0.5 + r/2: the stretched image covers exactly the
+    # source extent. The first/last centres sit just outside the pixel-centre
+    # range, hence "nearest" there (a 0 fill would dim the edge rows).
+    ratio = vox_ml_um / vox_dv_um
+    rows = np.arange(n_new, dtype=np.float64) * ratio - 0.5 + 0.5 * ratio
+    out = np.empty((n_new, mip.shape[1]), dtype=np.float32)
+    for c0 in range(0, mip.shape[1], int(slab_cols)):
+        cols = np.arange(min(int(slab_cols), mip.shape[1] - c0), dtype=np.float64)
+        coords = np.meshgrid(rows, cols, indexing="ij")
+        out[:, c0:c0 + cols.size] = ndi.map_coordinates(
+            np.asarray(mip[:, c0:c0 + cols.size], dtype=np.float32), coords,
+            order=1, mode="nearest",
+        )
+    return out
 
 
 def label_boundary_mask(label_slice: np.ndarray) -> np.ndarray:
@@ -1789,6 +1902,10 @@ def render_bregma_mips(
     no_boundary: bool = False,
     gamma: float = 1.0,
     auto_symmetry: bool = False,
+    ims_level: int = 0,
+    ims_channel: int = 0,
+    ims_timepoint: int = 0,
+    ims_hdf_cache_mb: int = 1024,
     fixed_nii: str | Path | None = None,
     chunk_points: int = 250_000,
     bregma_index: float | None = None,
@@ -1862,6 +1979,10 @@ def render_bregma_mips(
             channel_windows=channel_windows,
             gamma=gamma,
             auto_symmetry=auto_symmetry,
+            ims_level=ims_level,
+            ims_channel=ims_channel,
+            ims_timepoint=ims_timepoint,
+            ims_hdf_cache_mb=ims_hdf_cache_mb,
         )
     if space == "atlas":
         return render_atlas_space_mips(
@@ -2433,6 +2554,10 @@ def render_atlas_band_mips(
     channel_windows: list[tuple[float, float]] | None = None,
     gamma: float = 1.0,
     auto_symmetry: bool = False,
+    ims_level: int = 0,
+    ims_channel: int = 0,
+    ims_timepoint: int = 0,
+    ims_hdf_cache_mb: int = 1024,
 ) -> dict[str, object]:
     """Atlas-space slab with per-pixel curved windows, native-voxel band MIP.
 
@@ -2447,7 +2572,10 @@ def render_atlas_band_mips(
     ``zarr_path`` accepts one signal zarr or several (comma-separated string or
     list) for a false-color multi-channel composite; all channels must be zarrs
     of the same sample (same registration outputs and shape), each drawn with
-    its own colormap from ``cmaps``.
+    its own colormap from ``cmaps``. A path ending in ``.ims`` is read straight
+    from that Imaris file's ``ims_level`` (default 0 = full resolution, no L0
+    zarr needed), clipped to the registered grid from ``original_shape.json``;
+    every ims input reads the same ``ims_channel``.
 
     ``boundary_region`` (acronyms) draws ONLY those regions' outlines (subtree =
     region + children), traced from the atlas-space label slice at the slab
@@ -2470,7 +2598,18 @@ def render_atlas_band_mips(
             "Multi-channel rendering needs zarrs of the same sample directory "
             f"(got parents: {sorted({str(p.parent) for p in zarr_paths})})"
         )
-    arrays = [open_zarr_dataset(p) for p in zarr_paths]
+    ims_handles = []
+    arrays = []
+    for p in zarr_paths:
+        if p.suffix.lower() == ".ims":
+            dataset, info, handle = open_ims_signal(
+                p, resolution_level=ims_level, channel=ims_channel,
+                timepoint=ims_timepoint, hdf_cache_mb=ims_hdf_cache_mb,
+            )
+            ims_handles.append(handle)
+            arrays.append(ImsLevelView(dataset, registered_grid_shape_zyx(sample_dir, info.shape_zyx)))
+        else:
+            arrays.append(open_zarr_dataset(p))
     for p, arr in zip(zarr_paths, arrays):
         if arr.ndim != 3:
             raise ValueError(f"Expected a 3D (z, y, x) zarr, got shape {arr.shape} for {p}")
@@ -2591,16 +2730,25 @@ def render_atlas_band_mips(
                 )
                 for m in mips
             ]
+            # mip was bound to the pre-regrid native-grid array; single-channel
+            # rendering below must pick up the regridded array too.
+            mip = mips[0]
             logger.info(
                 "regridded band MIP onto atlas grid at %.1f um after %.1fs",
                 grid_pitch_um, time.perf_counter() - t1,
             )
             boundary = atlas_lines  # already standard atlas-space mm
-        elif atlas_lines is not None:
-            boundary = _atlas_lines_to_native_mm(
-                atlas_lines, z_mid, x_mid,
-                atlas_res_um=atlas_res_um, vox_ml_um=vox_ml, vox_dv_um=vox_dv,
-            )
+        else:
+            if ims_handles:
+                # native frame from an ims level: restore true proportions
+                # (one pixel per anisotropic voxel squashes DV by dv/ml)
+                mips = [stretch_dv_to_isotropic(m, vox_dv, vox_ml) for m in mips]
+                mip = mips[0]
+            if atlas_lines is not None:
+                boundary = _atlas_lines_to_native_mm(
+                    atlas_lines, z_mid, x_mid,
+                    atlas_res_um=atlas_res_um, vox_ml_um=vox_ml, vox_dv_um=vox_dv,
+                )
         boundary_groups = None
         group_colors = None
         if boundary_region:
@@ -2757,8 +2905,13 @@ def render_atlas_band_mips(
             thickness_mm=thickness_mm,
             tilt_deg=0.0,
             anchor=anchor,
-            voxel_xyz_um=(grid_pitch_um, grid_pitch_um, grid_pitch_um) if grid_pitch_um else voxel,
-            voxel_source=("atlas-grid %.1f um" % grid_pitch_um) if grid_pitch_um else voxel_source,
+            voxel_xyz_um=(grid_pitch_um, grid_pitch_um, grid_pitch_um) if grid_pitch_um else (
+                (vox_ml, vox_ml, vox_ml) if (ims_handles and not atlas_grid) else voxel
+            ),
+            voxel_source=("atlas-grid %.1f um" % grid_pitch_um) if grid_pitch_um else (
+                (f"{voxel_source}, DV stretched to isotropic {vox_ml:g} um")
+                if (ims_handles and not atlas_grid) else voxel_source
+            ),
             ap_lo=int(np.nanmin(y_win_lo)),
             ap_hi=int(np.nanmax(y_win_hi)),
             vmax=vmax_eff,
@@ -2813,6 +2966,8 @@ def render_atlas_band_mips(
         )
         logger.info("Rendered %s", out_path)
 
+    for handle in ims_handles:
+        handle.close()
     return {
         "zarr": str(zarr_path),
         "space": "atlas-band",
@@ -2821,6 +2976,8 @@ def render_atlas_band_mips(
         "thickness_mm": thickness_mm,
         "transform_convention": mapper.convention,
         "label_check": mapper.label_check,
+        "ims_level": int(ims_level) if ims_handles else None,
+        "ims_channel": int(ims_channel) if ims_handles else None,
         "outputs": outputs,
     }
 
@@ -2980,6 +3137,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--atlas-grid-pitch-um", type=float, default=None,
                         help="Atlas-grid sampling pitch for --atlas-grid "
                              "(default: native ML voxel size, e.g. 1.8)")
+    parser.add_argument("--ims-level", type=int, default=0,
+                        help="IMS pyramid level to read when --zarr points at an .ims file "
+                             "(default 0 = full resolution; atlas-band space only)")
+    parser.add_argument("--ims-channel", type=int, default=0,
+                        help="IMS channel index when --zarr points at an .ims file (default 0)")
+    parser.add_argument("--ims-timepoint", type=int, default=0,
+                        help="IMS timepoint index when --zarr points at an .ims file (default 0)")
+    parser.add_argument("--ims-hdf-cache-mb", type=int, default=1024,
+                        help="HDF5 chunk cache in MB for the .ims read (default 1024)")
     parser.add_argument("--split-atlas", action=argparse.BooleanOptionalAction, default=False,
                         help="atlas-band only: half-and-half composite -- left half native "
                              "signal, right half colored atlas annotation, split at the ML "
@@ -3028,6 +3194,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
+    if args.space != "atlas-band" and any(
+        Path(p.strip()).suffix.lower() == ".ims" for p in str(args.zarr).split(",") if p.strip()
+    ):
+        print("Error: .ims inputs are supported with --space atlas-band only "
+              "(the band MIP reads contiguous blocks; the point-sampling spaces need a zarr)",
+              file=sys.stderr)
+        return 1
     boundary_style = args.boundary_style or ("solid" if args.bilateral else "dashed")
     channel_windows = None
     if args.channel_windows:
@@ -3096,6 +3269,10 @@ def main(argv: list[str] | None = None) -> int:
             ap_window_margin_mm=args.ap_window_margin_mm,
             region_csv=args.region_csv,
             channel_windows=channel_windows,
+            ims_level=args.ims_level,
+            ims_channel=args.ims_channel,
+            ims_timepoint=args.ims_timepoint,
+            ims_hdf_cache_mb=args.ims_hdf_cache_mb,
         )
     except (AnchorError, ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
