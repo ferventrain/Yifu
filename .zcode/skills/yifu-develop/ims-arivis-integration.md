@@ -42,6 +42,21 @@
   详见 docs/arivis_objects_guide.md「写入陷阱」；核心/边缘/远端区域先查 xinzang/roi_*.zarr。
 
 
+### 3.1 ims 拷入与转 zarr（整批踩过）
+
+- 共享 ims 用 `cp "//192.168.110.104/Yifu/<批>/<f>.ims" <dst>/`（MSYS 认 `//host/…`，37GB≈6min）；
+  **别套 robocopy**——bash→PS 把反斜杠折半成 `H:\host\…`，且 robocopy 退出码 1 会被误判失败。
+- `ims_to_zarr --channels 1 --reg_channel 0` 一条跑必 `WinError 32`（同一 ims 双句柄）→ 拆两条：
+  `--channels 1 --reg_channel none` 与粗层 `--channels 0 --reg_channel 0 --reg_resolution_level 2`。
+- **粗层只能走 `--reg_channel`**：只有那条路径写 `ims_stride_xyz` / `ims_resolution_level`
+  （`_write_ims_coarse_attrs`，`ims_to_zarr.py:529`）。用 `--channels 0 --resolution_level 2` 不会写 →
+  `resolve_input_resolution_xyz` 按原生 1.8µm 兜底 → 25µm nii 缩 4 倍 → 图谱放大、label 铺满全卷。
+  补写属性要用**实测 stride**（如 3.933/3.857），别用 2ⁿ 近似。
+- 单通道 `-o` 时 `ch<N>_downsampled.zarr` 落在 `-o` 的**父目录**；多通道 root 输出会写进 `-o` 目录，
+  注意归位到样本根。
+- zarr 与 `_run_manifest.json` 都**不存体素大小**：从 ims `DataSetInfo/Image` 的 ExtMax0/1/2 ÷
+  Image X/Y/Z 算（attrs 是逐字符 `|S1` 数组，先 `b"".join(a).decode()`）。
+
 | 场景 | 要点 |
 |---|---|
 | python 读 ims | h5py 直读（本仓库惯例）；注意懒加载，别 np.asarray 全量 |
@@ -50,8 +65,34 @@
 | Imaris 互相锁 | arivis/Imaris 锁定 .sis/.ims 时脚本要用后备路径 |
 | 坐标互通 | arivis 对象坐标=原图体素坐标，按 Rect 包围盒归属 crop |
 
-## 4. 待补充（用户维护区）
+## 4. ims 写回（已跑通）
 
-- Imaris 端操作惯例（人工环节：谁、在哪个软件、做什么检查）
-- ims **写**回（Imaris 可打开）的清单——参见 TIFF→ims 转换器经验（root attrs、
-  no-NUL `|S1`、ExtMin/Max、深金字塔、RGBA 缩略图），如需展开另起小节
+工具 `pipeline_modules/utils/masked_zarr_to_ims.py`，**总是新建 .ims 文件、绝不原地改原 ims**：
+
+```bash
+python -m pipeline_modules.utils.masked_zarr_to_ims -i <mask.zarr> -o <out.ims> \
+  [--from_source_ims <原ims> --channel 0 | --append_as_new_channel] \
+  [--replacement_dense] [--pyramid 0|1|2] [--overwrite]
+```
+
+- 掩膜（uint16 label）不加 `--replacement_dense`，用 `--pyramid` 做 majority-vote 层；
+  `--replacement_dense` 是替换**连续图像**时用的（mean 池化、继承源通道色阶）。
+- Data chunk 默认 `64,256,256`，会自动缩到 Imaris 的 4MB 预算内；gzip level 默认 4。
+- **手写 ims 的 Data chunk XY 不要超过 512**（实测 `1024×1024` 会让 Imaris 10.1 打开即闪退）：
+  症状是双击文件后窗口一闪就退，Windows 错误报告记 `Imaris.exe` 异常代码 `c0000374`（堆损坏），
+  文件本身没坏（h5py 能逐层读、`ImarisConvert -m` 能解析元数据）。判据：同一生成器换
+  `(32,128,128)` 重写即可打开（A/B 已验证）。三层 uint8 的 HE 合成、用 `HE/stack_to_ims` 输出时注意。
+- **L0-only 也能被 Imaris 打开**且数值完整，只是缩小导航慢；要深金字塔再加 `--pyramid`。
+- ImarisConvert（`-if <fmt> -i in -of Imaris5 -o out.ims`）**读不了本仓库的普通 zarr**：
+  Imaris 只认 OME-Zarr 且需要 10.1+。
+- 读 Imaris 的 LZ4 压缩通道要 `import hdf5plugin`；金字塔层级只能看各层 `ImageSizeX/Y/Z`，
+  别用 h5 shape 推。
+- 区域抠取导出独立 IMS 全链路：resolve 区域子树 → 流式扫 `upsampled_atlas_label.zarr` 定 bbox →
+  bbox 内信号 × label 掩膜 → 裁剪 uint16 zarr → `masked_zarr_to_ims --replacement_dense --pyramid 1`。
+  量级 14–17.5GB/样本、5–15h/样本（label 流扫是瓶颈）；IMS 已存在即 skip、只剩 zarr 则重跑覆盖。
+  中文路径脚本走纯 ASCII 启动器（主脚本放项目文件夹，别放 `_active` 根，会被清理）。
+
+## 5. 待补充（用户维护区）
+
+- Imaris 端人工操作惯例（谁、在哪个软件、做什么检查）
+- arivis Pro 侧自动化（gRPC `read_imagedata`）的调用姿势细化

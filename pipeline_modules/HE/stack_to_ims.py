@@ -58,7 +58,10 @@ from pipeline_modules.utils.masked_zarr_to_ims import (
 HE_SUFFIX_RE = re.compile(r"^(?P<prefix>.+)_HE\.tiff?$", re.IGNORECASE)
 CHANNEL_NAMES = ("Red", "Green", "Blue")
 CHANNEL_COLORS = ("1.000 0.000 0.000", "0.000 1.000 0.000", "0.000 0.000 1.000")
-DEFAULT_CHUNK = (4, 1024, 1024)
+# XY chunk must stay small: 1024x1024 chunks make Imaris 10.1 crash on open
+# (WER: Imaris.exe exception c0000374 heap corruption, no error dialog).
+# (32, 128, 128) is verified openable and matches the chunking Imaris writes itself.
+DEFAULT_CHUNK = (32, 128, 128)
 
 
 def discover_he_slices(input_dir: Path) -> list[tuple[str, Path]]:
