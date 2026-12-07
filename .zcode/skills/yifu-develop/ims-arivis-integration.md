@@ -36,6 +36,34 @@
 - arivis 自动化正道：**arivis Pro 自带 Python3 + gRPC（read_imagedata）**，
   `.sis` 逆向仅作只读解析，别再投入。
 
+### 3.1 截图/快照导出 API（arivis Pro 4.4，源码核实）
+
+stub 位置：`C:\Program Files\arivis Deep Learning Trainer\Lib\site-packages\arivis\__init__.py`
+（自动生成于 2025-10-01，`arivis_4d` = Camera/ClippingPlane/MovieExportSettings，`arivis_core` = Size2D/Point3DF）。
+
+**连接前提：arivis Pro 主程序必须先运行**。脚本经 WM_COPYDATA + gRPC 找运行中的 arivisPro
+实例（`arivis/private/TryGetConnectionProperties.py`），无实例直接报错。解释器必须用 DL Trainer
+捆绑 Python（`arivis` 包只在那份 site-packages 里）：
+
+```bash
+"C:/Program Files/arivis Deep Learning Trainer/python.exe" 脚本.py
+```
+
+**批量截图**（指定视角 + 指定像素尺寸）：
+
+- `Viewer4D.capture_and_save_image(filename, render_resolution=Size2D(w,h),
+  data_resolution=-1, ui_scaling=1)` — 渲染当前场景存图，像素尺寸任意（arivis/__init__.py:995）；
+  另有 copy 到剪贴板变体。
+- 视角 = 相机五参数：`viewer.get_camera()` → `Camera.set_position / set_look_at /
+  set_up_vector / set_fov`（arivis_4d/__init__.py:44-104）；可在 arivis 里调好后 get 出来复用。
+- 2D 视口：`Viewer.set_plane / set_view_offset / set_zoom`，Viewer2D 也能 capture。
+- 渲染风格 setter：`set_render_mode / set_lighting_properties / set_clipping_plane /
+  set_z_scaling` 等，可脚本化固定出图风格。
+- 入口：`App.get_active_viewer()`；viewer 类型常量 VIEWER_2D/4D/PROJECTION/…（arivis/__init__.py:40-47）。
+
+冒烟测试：arivis Pro 开数据集 → `App.get_active_viewer().capture_and_save_image(
+"C:/Temp/test.png", Size2D(800,600))`，人眼看图。批量 = 循环 set_imageset + 摆相机 + capture。
+
 ## 3. 对接场景与已知坑
 - 写 .objects（对象掩膜回写）：Geometries 行 Type_Id 必须=7（勿抄 Objects 的 30）；Data body
   零初始化（空行 k=0）；坐标全局；run 终点闭区间；写后反填 Bounds、Arivis 关闭、先备份。

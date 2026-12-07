@@ -320,7 +320,11 @@ def midres_shape_from_volume_meta(vmeta: dict) -> tuple[tuple[int, int, int], di
     """LSFM stack-axis shape at ~target iso µm (before atlas spacing zoom)."""
     n_z = int(vmeta["n_input_slices"])
     y0, x0 = [int(v) for v in vmeta["input_yx"]]
-    src_x, src_y, src_z = [float(v) for v in vmeta["source_spacing_xyz_um"]]
+    src_key = (
+        "source_spacing_xyz_um" if "source_spacing_xyz_um" in vmeta
+        else "source_spacing_xyz_um_effective"
+    )
+    src_x, src_y, src_z = [float(v) for v in vmeta[src_key]]
     tgt = [float(v) for v in vmeta["target_spacing_xyz_um"]]
     tgt_iso = float(min(tgt))
     z_step = max(int(round(tgt_iso / src_z)), 1)
@@ -507,6 +511,322 @@ def unstraighten_label_volume(
         tangent_smooth_window=int(straighten_meta.get("tangent_smooth_window", 31)),
         frame_smooth_window=int(straighten_meta.get("frame_smooth_window", 31)),
     )
+
+
+def run_manual_untwist_backproject(
+    *,
+    wizard_dir: Path,
+    manual_untwist_dir: Path,
+    sample_nii: Path,
+    atlas_dir: Path,
+    out_dir: Path,
+    volume_meta_json: Path | None = None,
+    sample_dir: Path | None = None,
+    write_zarr: bool = False,
+    zarr_mode: str = "both",
+    full_native: bool = False,
+    zarr_chunks: tuple[int, int, int] = (64, 256, 256),
+    ants_out_name: str = "ants_out",
+) -> dict:
+    """Back-project labels for the v2 wizard chain (manual untwist + XY align).
+
+    Forward chain was: straight → per-slice untwist rotation → XY centroid align
+    (reg input). Inverse: ANTs fwd → un-XY-align → un-untwist → unstraighten.
+    """
+    import nibabel as nib
+
+    from pipeline_modules.registration.spinalj_manual_untwist_ui import (
+        _poly_interp_angles,
+        _slice_centroid_yx,
+        _smooth_1d,
+    )
+    from pipeline_modules.registration.spinalj_straighten_register import load_centerline_csv
+
+    wizard_dir = Path(wizard_dir)
+    mu_dir = Path(manual_untwist_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ants_out = wizard_dir / ants_out_name
+
+    reg_summary = json.loads((ants_out / "registration_summary.json").read_text(encoding="utf-8"))
+    straighten_meta = json.loads(
+        (wizard_dir / "straightened" / "straighten_meta.json").read_text(encoding="utf-8")
+    )
+    untwist_meta = json.loads((mu_dir / "untwist_meta.json").read_text(encoding="utf-8"))
+    xy_meta = json.loads((mu_dir / "xy_align_meta.json").read_text(encoding="utf-8"))
+    centerline = load_centerline_csv(wizard_dir / "centerline_zyx.csv")
+
+    segments_csv = Path(atlas_dir) / "Segments_Reference.csv"
+    unique_names, _name_to_id, z_ids = load_segment_legend(segments_csv)
+    id_to_name = {i + 1: n for i, n in enumerate(unique_names)}
+    legend_path = out_dir / "segment_id_legend.csv"
+    with legend_path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["segment_id", "name"])
+        for i, n in enumerate(unique_names):
+            w.writerow([i + 1, n])
+
+    # Moving template may be a piecewise-z-prewarped atlas (atlas_prewarp_* dir with
+    # prewarp_meta.json). Map per-output-slice segment ids through the prewarp
+    # mapping; fall back to plain template when absent.
+    reg_template = Path(reg_summary["moving_template"])
+    prewarp_meta_path = reg_template.parent / "prewarp_meta.json"
+    if prewarp_meta_path.exists():
+        pw = json.loads(prewarp_meta_path.read_text(encoding="utf-8"))
+        s_pairs = np.asarray(pw["pairs_sample"], float)
+        a_pairs = np.asarray(pw["pairs_atlas"], float)
+        k = np.arange(int(reg_summary["moving_shape"][2]), dtype=float)
+        slope_lo = (a_pairs[1] - a_pairs[0]) / (s_pairs[1] - s_pairs[0])
+        slope_hi = (a_pairs[-1] - a_pairs[-2]) / (s_pairs[-1] - s_pairs[-2])
+        src_z = np.interp(np.clip(k, s_pairs[0], s_pairs[-1]), s_pairs, a_pairs)
+        lo = k < s_pairs[0]
+        hi = k > s_pairs[-1]
+        src_z[lo] = a_pairs[0] + (k[lo] - s_pairs[0]) * slope_lo
+        src_z[hi] = a_pairs[-1] + (k[hi] - s_pairs[-1]) * slope_hi
+        z_use = z_ids[np.clip(np.rint(src_z).astype(int), 0, len(z_ids) - 1)]
+        logger.info(
+            "Prewarped moving template detected (%s): per-slice segment ids mapped through prewarp",
+            reg_template.name,
+        )
+    else:
+        z_use = z_ids
+    logger.info("Building segment volume from %s ...", segments_csv)
+    seg_xyz, seg_aff = build_segment_volume_xyz(reg_template, z_use)
+    lm = reg_summary.get("landmarks") or {}
+    if bool(lm.get("moving_z_flipped")):
+        logger.info("Registration used Z-flipped atlas; flipping segment volume along Z")
+        seg_xyz = np.ascontiguousarray(seg_xyz[:, :, ::-1])
+    seg_moving_path = out_dir / "segments_atlas_work.nii.gz"
+    nib.save(nib.Nifti1Image(seg_xyz, seg_aff), str(seg_moving_path))
+
+    fixed_nii = Path(reg_summary["fixed"])
+    fwd = list(reg_summary["fwdtransforms"])
+    for t in fwd:
+        if not Path(t).exists():
+            raise FileNotFoundError(f"Missing transform: {t}")
+    fixed_direction = np.asarray(reg_summary["fixed_direction"], dtype=np.float64)
+    moving_direction = np.asarray(reg_summary["moving_direction"], dtype=np.float64)
+
+    logger.info("Applying ANTs transforms -> XY-aligned straight space ...")
+    warped_zyx = apply_ants_to_fixed(
+        fixed_nii=fixed_nii,
+        moving_xyz=seg_xyz,
+        moving_affine=seg_aff,
+        fwdtransforms=fwd,
+        fixed_direction=fixed_direction,
+        moving_direction=moving_direction,
+    )
+
+    # Inverse XY align: shifts were never saved per-slice, recompute them from the
+    # untwisted volume exactly as align_stack_xy did (deterministic).
+    logger.info("Recomputing XY-align shifts from %s ...", mu_dir / "volume_straight_manual_untwist.nii.gz")
+    import cv2
+
+    untw_nii = nib.load(str(mu_dir / "volume_straight_manual_untwist.nii.gz"))
+    untw = np.asanyarray(untw_nii.dataobj).astype(np.float32)
+    untw = np.transpose(untw, (2, 1, 0))
+    n = untw.shape[0]
+    cy = np.full(n, np.nan)
+    cx = np.full(n, np.nan)
+    for z in range(n):
+        c = _slice_centroid_yx(untw[z])
+        if c is not None:
+            cy[z], cx[z] = c
+    z_all = np.arange(n, dtype=np.float64)
+    good = np.isfinite(cy) & np.isfinite(cx)
+    if int(good.sum()) < 8:
+        raise RuntimeError("Too few valid slice centroids to reproduce XY align shifts")
+    cy[~good] = np.interp(z_all[~good], z_all[good], cy[good])
+    cx[~good] = np.interp(z_all[~good], z_all[good], cx[good])
+    z0b, z1b = int(0.4 * (n - 1)), int(0.6 * (n - 1))
+    ty = float(np.median(cy[z0b : z1b + 1]))
+    tx = float(np.median(cx[z0b : z1b + 1]))
+    max_shift = float(xy_meta.get("max_shift_vox", 24.0))
+    smooth_window = int(xy_meta.get("smooth_window", 51))
+    dy = np.clip(ty - cy, -max_shift, max_shift)
+    dx = np.clip(tx - cx, -max_shift, max_shift)
+    half = max(5, smooth_window | 1) // 2
+    for arr in (dx, dy):
+        for i in range(n):
+            lo2, hi2 = max(0, i - half), min(n, i + half + 1)
+            med = float(np.median(arr[lo2:hi2]))
+            if abs(arr[i] - med) > max_shift * 0.5:
+                arr[i] = med
+    dx = np.clip(_smooth_1d(dx, smooth_window), -max_shift, max_shift)
+    dy = np.clip(_smooth_1d(dy, smooth_window), -max_shift, max_shift)
+    del untw
+    logger.info(
+        "XY-align shifts reproduced: mean|shift|=%.2f vox (meta mean=%.2f)",
+        float(np.hypot(dx, dy).mean()),
+        float(xy_meta.get("shift_vox_mean", -1.0)),
+    )
+
+    def _unxyalign(vol_u16: np.ndarray) -> np.ndarray:
+        out = np.zeros_like(vol_u16)
+        h, w2 = vol_u16.shape[1:]
+        for z in range(vol_u16.shape[0]):
+            if abs(dx[z]) >= 1e-3 or abs(dy[z]) >= 1e-3:
+                m = np.array([[1.0, 0.0, -dx[z]], [0.0, 1.0, -dy[z]]], dtype=np.float32)
+                out[z] = cv2.warpAffine(
+                    vol_u16[z], m, (w2, h), flags=cv2.INTER_NEAREST,
+                    borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+                )
+            else:
+                out[z] = vol_u16[z]
+        return out
+
+    def _ununtwist(vol_u16: np.ndarray) -> np.ndarray:
+        ang = np.load(mu_dir / "untwist_angles_deg.npy").astype(np.float64)
+        out = np.zeros_like(vol_u16)
+        h, w2 = vol_u16.shape[1:]
+        cxx, cyy = (w2 - 1) / 2.0, (h - 1) / 2.0
+        for z in range(vol_u16.shape[0]):
+            a = float(ang[z]) if z < len(ang) else 0.0
+            if abs(a) < 1e-6:
+                out[z] = vol_u16[z]
+                continue
+            m = cv2.getRotationMatrix2D((cxx, cyy), -a, 1.0)
+            out[z] = cv2.warpAffine(
+                vol_u16[z], m, (w2, h), flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+            )
+        return out
+
+    def _to_sample(warped_label_zyx: np.ndarray) -> np.ndarray:
+        lbl = _unxyalign(warped_label_zyx)
+        lbl = _ununtwist(lbl)
+        sample = nib.load(str(sample_nii))
+        target = tuple(int(v) for v in reversed(sample.shape))
+        sp_aff = tuple(float(abs(sample.affine[i, i])) for i in range(3))
+        spacing_zyx_um = (sp_aff[2], sp_aff[1], sp_aff[0])
+        return unstraighten_labels_zyx(
+            lbl,
+            centerline,
+            target,
+            spacing_zyx_um=spacing_zyx_um,
+            out_radius_yx_vox=int(straighten_meta["out_radius_yx_vox"]),
+            step_um=float(straighten_meta["step_um"]),
+            smooth_centerline_um=float(straighten_meta.get("smooth_centerline_um", 40.0)),
+            tangent_smooth_window=int(straighten_meta.get("tangent_smooth_window", 31)),
+            frame_smooth_window=int(straighten_meta.get("frame_smooth_window", 31)),
+        ), spacing_zyx_um
+
+    sample = nib.load(str(sample_nii))
+    sample_zyx_shape = tuple(int(v) for v in reversed(sample.shape))
+    sample_zyx_img = np.transpose(np.asanyarray(sample.dataobj), (2, 1, 0)).astype(np.float32)
+    seg_sample, spacing_zyx_um = _to_sample(warped_zyx)
+    sample_seg_path = out_dir / "segments_in_sample_for_reg.nii.gz"
+    save_nii_zyx(sample_seg_path, seg_sample, spacing_zyx_um)
+
+    ann_sample = None
+    sample_ann_path = None
+    if zarr_mode in ("annotation", "both"):
+        warped_ann = ants_out / "warped_annotation.nii.gz"
+        if not warped_ann.exists():
+            raise FileNotFoundError(f"Missing {warped_ann}")
+        logger.info("Back-projecting annotation from %s ...", warped_ann)
+        ann_flipped = load_nii_as_zyx_u16(warped_ann)
+        ann_sample, _ = _to_sample(ann_flipped)
+        sample_ann_path = out_dir / "annotation_in_sample_for_reg.nii.gz"
+        save_nii_zyx(sample_ann_path, ann_sample, spacing_zyx_um)
+
+    vmeta = None
+    if volume_meta_json and Path(volume_meta_json).exists():
+        vmeta = json.loads(Path(volume_meta_json).read_text(encoding="utf-8"))
+
+    lsfm_path = None
+    if vmeta is not None:
+        perm = tuple(vmeta.get("permute_zyx_to_atlas_zyx", [1, 0, 2]))
+        seg_lsfm = inverse_permute_to_lsfm(seg_sample, perm)
+        iso = float(min(vmeta.get("target_spacing_xyz_um", [10.0, 10.0, 20.0])))
+        lsfm_path = out_dir / "segments_in_lsfm_stack_axes.nii.gz"
+        save_nii_zyx(lsfm_path, seg_lsfm, (iso, iso, iso))
+        logger.info("Wrote LSFM-axis labels %s shape=%s", lsfm_path, seg_lsfm.shape)
+
+    write_qc_overlays(out_dir / "qc", sample_zyx_img, seg_sample, id_to_name)
+    del sample_zyx_img
+
+    zarr_paths: dict[str, str] = {}
+    if write_zarr:
+        if sample_dir is None:
+            sample_dir = wizard_dir.parent
+        sample_dir = Path(sample_dir)
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        if vmeta is None:
+            raise RuntimeError("--write_zarr requires volume_meta.json to recover LSFM geometry")
+
+        def _emit(name: str, labels_atlas: np.ndarray, extra: dict) -> Path:
+            mid, info = sample_for_reg_to_midres_lsfm(labels_atlas, vmeta)
+            mid_path = sample_dir / f"{name}.zarr"
+            logger.info("Writing mid-res zarr %s shape=%s ...", mid_path, mid.shape)
+            write_label_zarr(
+                mid_path,
+                mid,
+                chunks=zarr_chunks,
+                spacing_zyx_um=tuple(info["spacing_zyx_um"]),
+                extra_attrs={
+                    **extra,
+                    **{k: info[k] for k in ("z_step", "tgt_iso_um", "native_shape_zyx", "midres_shape_zyx")},
+                    "volume_meta": str(volume_meta_json),
+                    "axes": "ZYX_LSFM_stack",
+                },
+            )
+            zarr_paths[name] = str(mid_path)
+            if full_native:
+                nat_path = sample_dir / f"{name}_native.zarr"
+                src = [float(v) for v in vmeta["source_spacing_xyz_um"]]
+                logger.info("Writing native-resolution zarr %s (sparse chunked) ...", nat_path)
+                upsample_midres_to_native_zarr(
+                    mid,
+                    nat_path,
+                    native_shape_zyx=tuple(info["native_shape_zyx"]),
+                    z_step=int(info["z_step"]),
+                    chunks=(1, min(2048, zarr_chunks[1] * 4), min(2048, zarr_chunks[2] * 4)),
+                    spacing_zyx_um=(src[2], src[1], src[0]),
+                    extra_attrs={**extra, "axes": "ZYX_native_TIFF_stack"},
+                )
+                zarr_paths[f"{name}_native"] = str(nat_path)
+            return mid_path
+
+        if zarr_mode in ("segments", "both"):
+            _emit(
+                "spinalj_segments",
+                seg_sample,
+                {"label_kind": "vertebral_segments", "legend_csv": str(legend_path)},
+            )
+        if zarr_mode in ("annotation", "both"):
+            if ann_sample is None:
+                raise RuntimeError("annotation labels missing")
+            _emit(
+                "spinalj_annotation",
+                ann_sample,
+                {"label_kind": "spinalj_annotation_regions"},
+            )
+
+    fg = int(np.count_nonzero(seg_sample))
+    present = sorted({int(v) for v in np.unique(seg_sample) if int(v) > 0})
+    summary = {
+        "sample_nii": str(sample_nii),
+        "wizard_dir": str(wizard_dir),
+        "manual_untwist_dir": str(mu_dir),
+        "path": "manual_untwist_backproject",
+        "segments_in_sample_for_reg": str(sample_seg_path),
+        "annotation_in_sample_for_reg": str(sample_ann_path) if sample_ann_path else None,
+        "segments_in_lsfm_stack_axes": str(lsfm_path) if lsfm_path else None,
+        "legend": str(legend_path),
+        "n_labeled_voxels": fg,
+        "segment_ids_present": present,
+        "segment_names_present": [id_to_name[i] for i in present if i in id_to_name],
+        "zarr": zarr_paths,
+        "note": (
+            "Labels back-projected through the full v2 chain: ANTs fwd -> inverse XY align "
+            "-> inverse manual untwist -> inverse straighten. Mid-res zarr matches original "
+            "TIFF stack axes at ~target iso um."
+        ),
+    }
+    (out_dir / "backproject_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    logger.info("Done. Labeled voxels=%d segments=%s zarr=%s", fg, summary["segment_names_present"], zarr_paths)
+    return summary
 
 
 def run_wizard_backproject(
@@ -779,6 +1099,17 @@ def main() -> None:
         action="store_true",
         help="Reuse existing segments/annotation NIfTI in out_dir (skip ANTs/unstraighten)",
     )
+    p.add_argument(
+        "--manual_untwist",
+        action="store_true",
+        help="v2 wizard chain: also undo manual untwist rotation + XY align "
+        "(wizard_dir/manual_untwist with untwist/xy_align meta)",
+    )
+    p.add_argument(
+        "--untwist_dir",
+        default="",
+        help="Manual-untwist dir (default: <wizard_dir>/manual_untwist) for --manual_untwist",
+    )
     args = p.parse_args()
 
     wizard_dir = Path(args.wizard_dir)
@@ -801,6 +1132,25 @@ def main() -> None:
             zarr_mode=args.zarr_mode,
             full_native=bool(args.full_native),
             zarr_chunks=chunks,
+        )
+        return
+
+    if args.manual_untwist:
+        run_manual_untwist_backproject(
+            wizard_dir=wizard_dir,
+            manual_untwist_dir=(
+                Path(args.untwist_dir) if args.untwist_dir else wizard_dir / "manual_untwist"
+            ),
+            sample_nii=sample_nii,
+            atlas_dir=Path(args.atlas_dir),
+            out_dir=out_dir,
+            volume_meta_json=volume_meta if volume_meta.exists() else None,
+            sample_dir=Path(args.sample_dir) if args.sample_dir else wizard_dir.parent,
+            write_zarr=bool(args.write_zarr),
+            zarr_mode=args.zarr_mode,
+            full_native=bool(args.full_native),
+            zarr_chunks=chunks,
+            ants_out_name=str(args.ants_out_name),
         )
         return
 

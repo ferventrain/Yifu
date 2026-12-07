@@ -784,7 +784,10 @@ def run_ants_registration(
         landmark_meta["moving_z_flipped"] = bool(flipped_moving_z)
         initial_transform = landmark_meta["transform"]
 
-    fixed_matched = ants.histogram_match_image(fixed, moving)
+    # No histogram matching: with a large straightened FOV most sample voxels are
+    # faint background, and quantile matching maps that haze onto atlas tissue
+    # levels. Mattes MI is intensity-scale invariant, so use raw intensities.
+    fixed_matched = fixed
     # SyNRA = Rigid + Affine + SyN: rigid stage can recover ~180° in-plane rotations.
     syn_iters = tuple(int(v) for v in reg_iterations) if reg_iterations else None
     logger.info(
