@@ -1736,12 +1736,13 @@
   },
   {
    "id": "bregma_mip",
-   "cli": "python pipeline_modules/visualization/bregma_mip.py --zarr <C1.zarr[,C2.zarr,C3.zarr]> --cmap green,red,magenta --space atlas-band --bregma-mm <APmm> --thickness-mm <mm> --boundary-region DG,CA1 --channel-windows 'min:max,...' --region-csv <csv> --label-zarr <zarr> --transforms-dir <dir> --fixed-nii <nii> --output-dir <dir>",
-   "description": "Bregma 锚定的 atlas 平面 MIP 渲染: atlas-band 模式把图谱空间 slab 经 transforms 映回原生体素做带状最大值投影(atlas-grid 直立输出, 1px=1.8um, 默认无池化), 支持 C1/C2/C3 多通道假彩合成、指定脑区虚线轮廓、每通道固定显示窗口; 适合 DG/CA1 等目标脑区的冠状原分辨率成图(矢状面无此模式, 用项目内 brain_dgca1_sagittal_mip.py)",
+   "cli": "python pipeline_modules/visualization/bregma_mip.py --zarr <C1.zarr[,C2.zarr,C3.zarr]> --cmap green,red,magenta --space atlas-band [--plane coronal|sagittal|horizontal] --bregma-mm <mm> --thickness-mm <mm> --boundary-region DG,CA1 --channel-windows 'min:max,...' --region-csv <csv> --label-zarr <zarr> --transforms-dir <dir> --fixed-nii <nii> --output-dir <dir>",
+   "description": "Bregma 锚定的 atlas 平面 MIP 渲染: atlas-band 模式把图谱空间 slab 经 transforms 映回原生体素做带状最大值投影(atlas-grid 直立输出, 1px=1.8um, 默认无池化), 支持 C1/C2/C3 多通道假彩合成、指定脑区虚线轮廓、每通道固定显示窗口; 适合 DG/CA1 等目标脑区的冠状原分辨率成图; --plane sagittal/horizontal 用同一契约出矢状面(背朝上、前在左)与水平面(前在上), 非冠状 PNG 图外侧标 A/P/D/V 方向字母; native 空间仅冠状",
    "inputs": {
     "zarr": "信号 zarr, 逗号分隔多通道(顺序对应 --cmap 与 --channel-windows)",
-    "space": "atlas-band(默认; transform 校正+atlas-grid 直立) | atlas | native",
-    "bregma-mm": "slab 中心, bregma 坐标(前正后负), 逗号分隔可多张",
+    "space": "atlas-band(默认; transform 校正+atlas-grid 直立) | atlas | native(仅冠状)",
+    "bregma-mm": "slab 中心沿切面法向、距 bregma 的 mm(与 atlas_slice 同一约定), 逗号分隔可多张: 冠状=AP(前正后负); 矢状=ML 距正中线(atlas ML 228, 正值朝冠状图右侧); 水平=DV 距 bregma DV 面(atlas DV 18, 正值腹侧; 0 只擦到皮层背侧表面, 取 2 左右见全脑断面)",
+    "plane": "coronal(默认; 法向 AP, 行 DV 列 ML) | sagittal(法向 ML, 行 DV 列 AP) | horizontal(法向 DV, 行 AP 列 ML); atlas-band 与 atlas 支持, native 仅冠状; --split-atlas/--overlay-atlas/--auto-symmetry/--bilateral 仅冠状",
     "thickness-mm": "slab 厚度(法向)",
     "boundary-region": "只画这些脑区缩树的虚线轮廓(如 DG,CA1); 轮廓面自动取 slab 内子树体素最多者",
     "channel-windows": "每通道固定显示窗口 'min:max,...'(如 '150:600,100:1000,200:3000'); 低于 min 归零, 高于 max 饱和; 设置后覆盖 --percentile/--vmax",
@@ -1751,12 +1752,16 @@
     "max-pixels": "默认 0=不池化(全分辨率); 设正值会降采样且 extent 曾有 bug, 建议保持 0"
    },
    "outputs": {
-    "png": "<output-dir>/<样本>_<通道组合>_atlasband_atlasgrid_bregma{AP}mm_thick{T}mm_{style}.png"
+    "png": "<output-dir>/<样本>_<通道组合>_atlasband_atlasgrid_bregma{AP}mm_thick{T}mm_{style}.png (冠状, 文件名不变); 非冠状把 bregma{AP}mm 换成 sagittal_ml{ML}mm / horizontal_dv{DV}mm; --space atlas 为 ..._atlas_{sagittal_ml|horizontal_dv}{mm}mm_thick{T}mm_pitch{P}um_{style}.png"
    },
    "common_commands": [
     {
      "description": "DG/CA1 三通道冠状 MIP(0901, 每 DV 层取 DG+CA1 体素最多的 AP 面)",
      "powershell": "python pipeline_modules/visualization/bregma_mip.py --zarr C1.zarr,C2.zarr,C3.zarr --cmap green,red,magenta --space atlas-band --bregma-mm -2.12 --thickness-mm 0.15 --boundary-region DG,CA1 --channel-windows '150:600,100:1000,200:3000' --region-csv S:/_frangi_trials2/Region_Csv_Rev1_updated.CSV --label-zarr S:/Arivis_Analysis/_active/YF2026050901_vessel_hpc/atlas_label.zarr --transforms-dir S:/Arivis_Analysis/_active/YF2026050901_vessel_hpc/transforms --fixed-nii S:/Arivis_Analysis/_active/YF2026050901_vessel_hpc/ch3_downsample/volume.nii.gz --output-dir S:/Arivis_Analysis/_active/huangchunxia/dg_ca1_mip"
+    },
+    {
+     "description": "07001 全脑血管单通道三切面 MIP: --plane 换成 sagittal --bregma-mm 0(正中线) / horizontal --bregma-mm 2.0(bregma 下 2 mm, 海马层面) / coronal --bregma-mm 0; 该样本配准用的是 official25 标注, 必须显式 --atlas-label",
+     "powershell": "python -m pipeline_modules.visualization.bregma_mip --zarr S:/Arivis_Analysis/_active/huangchunxia/YF2026073001/C1.zarr --cmap viridis --space atlas-band --plane sagittal --bregma-mm 0 --thickness-mm 0.15 --label-zarr S:/Arivis_Analysis/_active/huangchunxia/YF2026073001_reg/upsampled_atlas_label.zarr --transforms-dir S:/Arivis_Analysis/_active/huangchunxia/YF2026073001_reg/transforms --fixed-nii S:/Arivis_Analysis/_active/huangchunxia/YF2026073001_reg/ch1_downsample/volume.nii.gz --atlas-label S:/Yifu_data/reference/atlas_label_official25_uint32.tiff --atlas-image S:/Yifu_data/reference/atlas.tiff --output-dir S:/Yifu/_tmp/vessel_deck_figs/mip"
     }
    ]
   }

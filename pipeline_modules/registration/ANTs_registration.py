@@ -12,6 +12,7 @@ import tifffile
 
 try:
     from pipeline_modules.registration.label_codec import (
+        atlas_ids_matching,
         build_label_id_codec,
         decode_label_codes,
         ensure_label_storage_dtype,
@@ -39,6 +40,7 @@ try:
     from pipeline_modules.utils.run_manifest import write_run_manifest
 except ImportError:
     from .label_codec import (  # type: ignore[no-redef]
+        atlas_ids_matching,  # type: ignore[no-redef]
         build_label_id_codec,
         decode_label_codes,
         ensure_label_storage_dtype,
@@ -259,6 +261,39 @@ def _upsample_label_batch(job: dict[str, object]) -> int:
     return written
 
 
+def _nearest_source_indices(n_src: int, n_dst: int, dst_start: int, dst_stop: int) -> np.ndarray:
+    """Source index for each destination pixel of cv2.resize(..., INTER_NEAREST).
+
+    cv2 maps destination ``d`` to ``floor(d * n_src / n_dst)``, so the lookup is
+    per pixel and a sub-rectangle computed on its own equals the full-slice
+    result cropped (verified against cv2 on 12 size pairs incl. tile crops).
+    """
+    return np.floor(np.arange(dst_start, dst_stop, dtype=np.float64) * n_src / n_dst).astype(np.int64)
+
+
+def _write_upsampled_label_chunk(job: dict[str, object]) -> int:
+    """Compute one whole Zarr chunk of the upsampled label and write it.
+
+    A chunk is written exactly once, in full: writing thin slabs into tall
+    chunks re-compresses every touched chunk per slab (a 12-slice slab into
+    256-slice chunks re-wrote ~17 GB per slice on a 7437x8854 brain).
+    """
+    dataset = job["dataset"]
+    source_volume = job["source_volume"]
+    z_indices = job["z_indices"]
+    cz, cy, cx = job["chunk_shape"]
+    iz, iy, ix = job["chunk_index"]
+    z0, y0, x0 = iz * cz, iy * cy, ix * cx
+    zr = z_indices[z0:min(z0 + cz, len(z_indices))]
+    rows = _nearest_source_indices(source_volume.shape[1], job["dst_shape"][1], y0, min(y0 + cy, job["dst_shape"][1]))
+    cols = _nearest_source_indices(source_volume.shape[2], job["dst_shape"][2], x0, min(x0 + cx, job["dst_shape"][2]))
+    block = source_volume[zr[:, None, None], rows[None, :, None], cols[None, None, :]]
+    dataset[z0:z0 + len(zr), y0:y0 + len(rows), x0:x0 + len(cols)] = np.rint(block).astype(
+        job["dtype"], copy=False
+    )
+    return 1
+
+
 class BidirectionalRegistration:
     """双向配准类：支持atlas到image和image到atlas的配准"""
     
@@ -425,6 +460,37 @@ class BidirectionalRegistration:
         
         # Density Config
         self.density_cfg_path = density_cfg_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Region_Csv_Rev2_updated.CSV')
+
+        # Atlas regions the sample does not have (registration.atlas_exclude_keywords,
+        # e.g. an olfactory bulb knocked off): removed from the atlas image before
+        # any registration stage so nothing tries to match them, and dropped from
+        # every label this object writes.
+        self.excluded_atlas_ids = atlas_ids_matching(
+            registration_config.get("atlas_exclude_keywords"), self.density_cfg_path,
+            self.atlas_label_id_lut if self.atlas_label_id_lut is not None else [],
+        )
+        if self.excluded_atlas_ids.size:
+            self._drop_excluded_from_atlas_image()
+
+    def _drop_excluded_from_atlas_image(self) -> None:
+        codes = np.rint(self.atlas_label.numpy()).astype(np.int64, copy=False)
+        drop_xyz = np.isin(np.asarray(self.atlas_label_id_lut)[codes], self.excluded_atlas_ids)
+        image = self.atlas_image.numpy()
+        self.atlas_image = self.atlas_image.new_image_like(np.where(drop_xyz, 0, image).astype(image.dtype))
+        logger.info(
+            "Excluded from registration by registration.atlas_exclude_keywords: %d atlas regions "
+            "(ids %s), %d template voxels set to background",
+            int(self.excluded_atlas_ids.size), self.excluded_atlas_ids.tolist(), int(drop_xyz.sum()),
+        )
+
+    def _drop_excluded_ids(self, label_zyx: np.ndarray) -> np.ndarray:
+        """Background inside the excluded atlas regions (0 elsewhere untouched)."""
+        excluded = getattr(self, "excluded_atlas_ids", np.empty(0, dtype=np.int64))
+        if excluded.size:
+            hit = np.isin(label_zyx, excluded)
+            if hit.any():
+                label_zyx = np.where(hit, 0, label_zyx)
+        return label_zyx
 
     def _apply_atlas_flip(self, flip, *, source: str) -> None:
         axes = axes_from_flip(flip)
@@ -845,15 +911,22 @@ class BidirectionalRegistration:
                              label_id_lut: np.ndarray | None = None,
                              *,
                              max_workers: int = 0,
-                             slice_batch: int | None = None) -> None:
-        """分块上采样标签图像 - 强制对齐到原始尺寸"""
+                             slice_batch: int | None = None,
+                             zarr_output: Path | None = None) -> None:
+        """分块上采样标签图像 - 强制对齐到原始尺寸
+
+        ``zarr_output`` given: the label is upsampled chunk-by-chunk straight
+        into a new Zarr (same layout/attrs as the TIFF->Zarr conversion) and
+        ``output_dir`` is ignored. Without it the legacy TIFF stack is written.
+        """
         _ = method, chunk_size
-        output_path = Path(output_dir)
-        output_path.mkdir(parents=True, exist_ok=True)
+        if zarr_output is None:
+            output_path = Path(output_dir)
+            output_path.mkdir(parents=True, exist_ok=True)
         
         arr = label_image.numpy()
         # ANTs numpy is (X, Y, Z); pipeline volumes are saved as (Z, Y, X).
-        source_volume = decode_label_codes(np.transpose(arr, (2, 1, 0)), label_id_lut)
+        source_volume = self._drop_excluded_ids(decode_label_codes(np.transpose(arr, (2, 1, 0)), label_id_lut))
         
         source_shape = source_volume.shape
         target_shape = self.original_shape # (Z, Y, X)
@@ -869,6 +942,15 @@ class BidirectionalRegistration:
 
         read_batch = resolve_slice_batch(slice_batch, default=16)
         worker_count = resolve_stack_workers(max_workers)
+
+        if zarr_output is not None:
+            self._write_upsampled_label_zarr(
+                zarr_output, source_volume, z_indices, target_shape, output_dtype,
+                worker_count=worker_count,
+            )
+            logger.info("Saved %d slices to %s", len(z_indices), zarr_output)
+            return
+
         logger.info(
             "Upsampling with %d worker(s), %d slice(s) per batch",
             worker_count,
@@ -900,6 +982,62 @@ class BidirectionalRegistration:
             
         logger.info("Saved %d slices to %s", len(z_indices), output_path)
 
+    def _write_upsampled_label_zarr(
+        self, zarr_path: Path, source_volume: np.ndarray, z_indices: np.ndarray,
+        target_shape: Tuple[int, int, int], output_dtype, *, worker_count: int,
+    ) -> None:
+        """Upsampled label written into a fresh Zarr store, one whole chunk per job.
+
+        Each Zarr chunk is computed from the source by direct index lookup and
+        written once in full, so peak memory is a few chunks regardless of brain
+        size, and no chunk is ever read-modify-written.
+        """
+        from pipeline_modules.utils.zarr_io import (
+            create_array,
+            ome_ngff_multiscales,
+            open_output_group,
+        )
+
+        root = open_output_group(zarr_path)
+        dataset = create_array(
+            root,
+            "0",
+            shape=tuple(int(v) for v in target_shape),
+            chunks=tuple(self.zarr_chunk_size),
+            dtype=output_dtype,
+            compressor="default",
+        )
+        root.attrs["multiscales"] = ome_ngff_multiscales(["0"], ndim=3)
+
+        cz, cy, cx = (int(v) for v in self.zarr_chunk_size)
+        tz, ty, tx = (int(v) for v in target_shape)
+        chunk_jobs = [
+            (iz, iy, ix)
+            for iz in range(-(-tz // cz))
+            for iy in range(-(-ty // cy))
+            for ix in range(-(-tx // cx))
+        ]
+        base_job: dict[str, object] = {
+            "dataset": dataset,
+            "source_volume": source_volume,
+            "z_indices": z_indices,
+            "chunk_shape": (cz, cy, cx),
+            "dst_shape": (tz, ty, tx),
+            "dtype": output_dtype,
+        }
+        logger.info(
+            "Upsampling %d slices chunk-wise into %s: %d chunk(s) of %s with %d worker(s)",
+            len(z_indices), zarr_path, len(chunk_jobs), (cz, cy, cx), worker_count,
+        )
+        run_bounded_batches(
+            [ {**base_job, "chunk_index": idx} for idx in chunk_jobs ],
+            _write_upsampled_label_chunk,
+            worker_count=worker_count,
+            progress_total=len(chunk_jobs),
+            desc="Upsampling label chunks",
+            unit="chunk",
+        )
+
     def _write_ds_brain_mask_cache(self, warped_label, cache_path: Path) -> None:
         """Write the factor-4 brain-mask cache derived from the warped label.
 
@@ -907,7 +1045,11 @@ class BidirectionalRegistration:
         re-streamming the full-resolution upsampled label.
         """
         arr = warped_label.numpy()
-        source_mask = np.transpose(arr, (2, 1, 0)) != 0
+        label_zyx = np.transpose(arr, (2, 1, 0))
+        lut = getattr(self, "atlas_label_id_lut", None)
+        if lut is not None:
+            label_zyx = decode_label_codes(label_zyx, lut)     # registration passes the encoded image
+        source_mask = self._drop_excluded_ids(label_zyx) != 0
         z_indices = np.round(
             np.linspace(0, source_mask.shape[0] - 1, self.original_shape[0])
         ).astype(int)
@@ -941,6 +1083,21 @@ class BidirectionalRegistration:
                         "Skipping upsampled atlas label output "
                         "(registration.save_upsampled_label=false, save_upsampled_label_zarr=false)."
                     )
+                elif not self.save_upsampled_label:
+                    # Zarr only: upsample straight into the store. No TIFF stack
+                    # is written and read back (that round trip asked for 222 GiB
+                    # of RAM on a large brain and doubled the wall time).
+                    label_zarr = self.sample_dir / "upsampled_atlas_label.zarr"
+                    if label_dir.exists():
+                        shutil.rmtree(label_dir)
+                    if label_zarr.exists():
+                        shutil.rmtree(label_zarr)
+                    self.upsample_label_chunked(
+                        results['warped_label'],
+                        str(label_dir),
+                        label_id_lut=self.atlas_label_id_lut,
+                        zarr_output=label_zarr,
+                    )
                 else:
                     # Label outputs are derived from THIS registration run:
                     # stale files from an earlier registration (e.g. before a
@@ -968,50 +1125,55 @@ class BidirectionalRegistration:
                             dataset_name="0",
                         )
 
-                    if self.save_upsampled_label_zarr and label_zarr.exists():
-                        from pipeline_modules.utils.zarr_io import mark_ngff_label
+                if self.save_upsampled_label_zarr and label_zarr.exists():
+                    from pipeline_modules.utils.zarr_io import mark_ngff_label
 
-                        mark_ngff_label(label_zarr)
-                        logger.info(
-                            "Marked label Zarr as NGFF Labels (opens in napari): %s",
-                            label_zarr,
-                        )
+                    mark_ngff_label(label_zarr)
+                    logger.info(
+                        "Marked label Zarr as NGFF Labels (opens in napari): %s",
+                        label_zarr,
+                    )
 
-                    if self.registration_config.get("save_upsampled_label_hemisphere_zarr", False):
-                        hemisphere_zarr = self.sample_dir / "atlas_label_hemisphere.zarr"
-                        if hemisphere_zarr.exists():
-                            shutil.rmtree(hemisphere_zarr)
-                        from pipeline_modules.registration.atlas_label_to_hemisphere import (
-                            convert_hemisphere_from_transform,
-                        )
+                if self.registration_config.get("save_upsampled_label_hemisphere_zarr", False):
+                    hemisphere_zarr = self.sample_dir / "atlas_label_hemisphere.zarr"
+                    if hemisphere_zarr.exists():
+                        shutil.rmtree(hemisphere_zarr)
+                    from pipeline_modules.registration.atlas_label_to_hemisphere import (
+                        convert_hemisphere_from_transform,
+                    )
 
-                        # Warp the standard-space midline with this
-                        # registration's own transform (in-memory objects).
-                        convert_hemisphere_from_transform(
-                            self.sample_dir,
-                            hemisphere_zarr,
-                            atlas_label_tiff=self.atlas_label_path,
-                            transformlist=results["transforms"]["fwdtransforms"],
-                            fixed_image=self.register_image,
-                            target_shape=self.original_shape,
-                            # Hemisphere painting must see the same atlas
-                            # orientation as registration; otherwise an ML
-                            # flip swaps left/right in the output labels.
-                            flip_axes=axes_from_flip(self.effective_flip_atlas),
-                            # NOTE: do NOT pass self.atlas_image here — its
-                            # direction was forced to identity AFTER the label
-                            # image was created; the label warp used the
-                            # original atlas direction, and so must this.
-                        )
+                    # Warp the standard-space midline with this
+                    # registration's own transform (in-memory objects).
+                    convert_hemisphere_from_transform(
+                        self.sample_dir,
+                        hemisphere_zarr,
+                        atlas_label_tiff=self.atlas_label_path,
+                        transformlist=results["transforms"]["fwdtransforms"],
+                        fixed_image=self.register_image,
+                        target_shape=self.original_shape,
+                        # Hemisphere painting must see the same atlas
+                        # orientation as registration; otherwise an ML
+                        # flip swaps left/right in the output labels.
+                        flip_axes=axes_from_flip(self.effective_flip_atlas),
+                        # regions excluded from the registration must not
+                        # survive in the left/right label either
+                        label_zyx=self._drop_excluded_ids(decode_label_codes(
+                            np.transpose(results["warped_label"].numpy(), (2, 1, 0)), self.atlas_label_id_lut
+                        )),
+                        # NOTE: do NOT pass self.atlas_image here — its
+                        # direction was forced to identity AFTER the label
+                        # image was created; the label warp used the
+                        # original atlas direction, and so must this.
+                    )
 
-                    if self.save_upsampled_label_zarr and label_zarr.exists():
-                        brain_mask_cache = brain_mask_ds_path(label_zarr)
-                        if not brain_mask_cache.exists():
-                            self._write_ds_brain_mask_cache(results["warped_label"], brain_mask_cache)
+                if self.save_upsampled_label_zarr and label_zarr.exists():
+                    brain_mask_cache = brain_mask_ds_path(label_zarr)
+                    if not brain_mask_cache.exists():
+                        self._write_ds_brain_mask_cache(results["warped_label"], brain_mask_cache)
 
-                    if not self.save_upsampled_label and label_dir.exists():
-                        shutil.rmtree(label_dir)
-                        logger.info("Removed intermediate upsampled atlas label TIFF stack: %s", label_dir)
+                if not self.save_upsampled_label and label_dir.exists():
+                    shutil.rmtree(label_dir)
+                    logger.info("Removed intermediate upsampled atlas label TIFF stack: %s", label_dir)
             else:
                 # Save warped mask (already in atlas space)
                 mask_dir = self.sample_dir / f"ch{self.signal_channel}_warped_mask"

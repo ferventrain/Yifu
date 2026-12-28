@@ -141,6 +141,15 @@ class RegistrationCfg(BaseModel):
     )
     upsample_method: str = Field("nearest", description="Interpolation for upsampling: nearest, linear, cubic, quintic")
     chunk_size: int = Field(50, ge=1, description="Chunk size (slices) for chunked label upsampling")
+    atlas_exclude_keywords: List[str] = Field(
+        [],
+        description=(
+            "Text fragments matched case-insensitively against region names of the region CSV for "
+            "atlas regions the sample does not have, e.g. ['olfactory bulb'] for a bulb knocked off. "
+            "They are removed from the atlas image before any registration stage and dropped from "
+            "every label output."
+        ),
+    )
 
     @field_validator("flip_atlas")
     @classmethod

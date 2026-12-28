@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import numpy as np
 from pathlib import Path
 
 import pytest
@@ -208,13 +209,15 @@ class TestExportAndManifest:
 
         manifest = load_capability_manifest()
         assert manifest["module"] == "registration"
-        assert len(manifest["entrypoints"]) == 5
+        assert len(manifest["entrypoints"]) == 7
         entry_ids = {e["id"] for e in manifest["entrypoints"]}
         assert "run_full_pipeline" in entry_ids
         assert "analyze_zarr_graph" in entry_ids
         assert "convert_atlas_label_to_hemisphere" in entry_ids
         assert "merge_atlas_regions" in entry_ids
         assert "run_spinal_segment_analysis" in entry_ids
+        assert "landmark_refine_ui" in entry_ids
+        assert "landmark_correction" in entry_ids
 
 
 # ---------------------------------------------------------------------------
@@ -467,3 +470,279 @@ class TestIntensityClip:
         assert _parse_intensity_clip({"intensity_clip": 100}) == 100.0
         with pytest.raises(ValueError):
             _parse_intensity_clip({"intensity_clip": 0})
+
+
+# ---------------------------------------------------------------------------
+# Label upsampling: direct-to-Zarr must equal the legacy TIFF path
+# ---------------------------------------------------------------------------
+
+
+def _upsample_registrator(tmp_path: Path, original_shape):
+    from pipeline_modules.registration.ANTs_registration import (
+        BidirectionalRegistration,
+    )
+
+    registrator = BidirectionalRegistration.__new__(BidirectionalRegistration)
+    registrator.sample_dir = tmp_path
+    registrator.original_shape = tuple(original_shape)
+    registrator.zarr_chunk_size = (5, 40, 40)
+    return registrator
+
+
+class TestUpsampleLabelDirectToZarr:
+    def test_direct_zarr_equals_legacy_tiff_stack(self, tmp_path: Path):
+        ants = pytest.importorskip("ants")
+        import numpy as np
+        import tifffile
+        import zarr
+
+        rng = np.random.default_rng(0)
+        source = rng.integers(0, 7, size=(6, 30, 25)).astype(np.float32)
+        label_image = ants.from_numpy(np.transpose(source, (2, 1, 0)))  # ANTs is (X, Y, Z)
+        original_shape = (37, 118, 97)
+        registrator = _upsample_registrator(tmp_path, original_shape)
+
+        legacy_dir = tmp_path / "legacy"
+        registrator.upsample_label_chunked(label_image, str(legacy_dir), max_workers=2, slice_batch=4)
+        direct_path = tmp_path / "direct.zarr"
+        registrator.upsample_label_chunked(
+            label_image, str(tmp_path / "unused"), max_workers=2, slice_batch=4, zarr_output=direct_path
+        )
+
+        legacy = np.stack([tifffile.imread(p) for p in sorted(legacy_dir.glob("label_*.tiff"))])
+        direct = zarr.open_group(str(direct_path), mode="r")["0"][:]
+        assert legacy.shape == original_shape
+        np.testing.assert_array_equal(direct, legacy)
+        assert direct.dtype == legacy.dtype
+        assert not (tmp_path / "unused").exists()
+
+    def test_store_layout_matches_tiff_to_zarr(self, tmp_path: Path):
+        ants = pytest.importorskip("ants")
+        import numpy as np
+        import zarr
+
+        source = np.arange(2 * 10 * 10, dtype=np.float32).reshape(2, 10, 10) % 5
+        label_image = ants.from_numpy(np.transpose(source, (2, 1, 0)))
+        direct_path = tmp_path / "direct.zarr"
+        _upsample_registrator(tmp_path, (12, 40, 40)).upsample_label_chunked(
+            label_image, str(tmp_path / "unused"), zarr_output=direct_path
+        )
+
+        root = zarr.open_group(str(direct_path), mode="r")
+        assert root.attrs["multiscales"][0]["axes"][0]["name"] == "z"
+        assert list(root["0"].chunks) == [5, 40, 40]
+
+    def test_nearest_index_lookup_matches_cv2_resize(self):
+        """The chunk-wise direct path gathers by index instead of calling
+        cv2.resize on a full slice; both must pick the same source pixel."""
+        cv2 = pytest.importorskip("cv2")
+        import numpy as np
+
+        from pipeline_modules.registration.ANTs_registration import _nearest_source_indices
+
+        rng = np.random.default_rng(0)
+        for n_src, n_dst in [(664, 8854), (553, 7437), (30, 118), (3, 997), (999, 1001), (1, 5), (5, 1)]:
+            src = rng.integers(0, 5000, size=(n_src, 11)).astype(np.float32)
+            cv2_rows = np.rint(cv2.resize(src, (11, n_dst), interpolation=cv2.INTER_NEAREST))
+            assert np.array_equal(np.rint(src[_nearest_source_indices(n_src, n_dst, 0, n_dst)]), cv2_rows)
+            # a sub-range looked up on its own equals the crop of the full result
+            mid = n_dst // 2
+            assert np.array_equal(
+                np.rint(src[_nearest_source_indices(n_src, n_dst, mid, n_dst)]), cv2_rows[mid:]
+            )
+
+
+def test_zarr_only_registration_skips_tiff_round_trip(tmp_path: Path):
+    """save_upsampled_label=false + save_upsampled_label_zarr=true must go straight
+    to the Zarr store; the TIFF->Zarr conversion stays reserved for the TIFF branch."""
+    source = (Path(__file__).resolve().parents[1] / "pipeline_modules" / "registration" / "ANTs_registration.py").read_text(
+        encoding="utf-8"
+    )
+    block = source.split("def save_registration_results")[1].split("def check_and_run_density_analysis")[0]
+    direct_pos = block.find("zarr_output=label_zarr")
+    convert_pos = block.find("convert_tiff_to_zarr(")
+    assert 0 < direct_pos < convert_pos
+    assert "elif not self.save_upsampled_label:" in block
+
+
+def test_zarr_only_save_runs_post_label_steps(tmp_path: Path, monkeypatch) -> None:
+    """Behavioural guard for the direct-to-Zarr path: NGFF marking and the
+    factor-4 brain-mask cache must be produced just like on the TIFF path.
+    (An earlier version put the branch before those steps and silently skipped
+    them; XMQ_B 2026-12-10 shipped a label with no hemisphere zarr.)"""
+    ants = pytest.importorskip("ants")
+    import numpy as np
+    import tifffile
+    import zarr
+
+    from pipeline_modules.registration.ANTs_registration import BidirectionalRegistration
+    from pipeline_modules.registration.brain_mask_ds import brain_mask_ds_path
+
+    atlas_label = tmp_path / "atlas_label.tiff"
+    label = np.zeros((30, 30, 30), dtype=np.uint16)
+    label[8:22, 8:22, 8:22] = 315  # one region
+    tifffile.imwrite(str(atlas_label), label)
+    fixed = ants.from_numpy(label.astype(np.float32))
+    monkeypatch.setattr(ants, "registration", lambda *a, **k: {"fwdtransforms": [], "warpedmovout": fixed})
+
+    registrator = BidirectionalRegistration.__new__(BidirectionalRegistration)
+    registrator.sample_dir = tmp_path
+    registrator.save_upsampled_label = False
+    registrator.save_upsampled_label_zarr = True
+    registrator.registration_config = {"save_upsampled_label_hemisphere_zarr": False}
+    registrator.atlas_label_path = atlas_label
+    registrator.register_image = fixed
+    registrator.original_shape = (60, 60, 60)
+    registrator.effective_flip_atlas = [False, False, False]
+    registrator.atlas_label_id_lut = None
+    registrator.zarr_chunk_size = (16, 32, 32)
+
+    registrator.save_registration_results(
+        {"mode": "atlas2image", "warped_label": fixed, "warped_image": fixed,
+         "transforms": {"fwdtransforms": []}},
+        save_transforms=False, save_registered_image=False,
+    )
+
+    attrs = zarr.open_group(str(tmp_path / "upsampled_atlas_label.zarr"), mode="r").attrs
+    assert attrs.get("image-label") == {"version": "0.4"}, "NGFF label marking skipped"
+    assert brain_mask_ds_path(tmp_path / "upsampled_atlas_label.zarr").exists(), "brain-mask cache skipped"
+    assert not (tmp_path / "upsampled_atlas_label").exists()
+
+
+# ---------------------------------------------------------------------------
+# registration.atlas_exclude_keywords: structures the sample does not have
+# ---------------------------------------------------------------------------
+
+
+class TestAtlasExcludeKeywords:
+    """A knocked-off olfactory bulb must not pull the registration and must not
+    appear in any label the module writes."""
+
+    IDS = (11, 12, 21)                                                # two bulb layers, one other region
+
+    def _fixture(self, tmp_path: Path):
+        import ants
+        import numpy as np
+        import tifffile
+
+        from pipeline_modules.registration.ANTs_registration import BidirectionalRegistration
+
+        shape = (10, 12, 8)                                          # x, y, z
+        label = np.zeros(shape, np.uint16)
+        label[1:4] = self.IDS[0]
+        label[4:7] = self.IDS[1]
+        label[7:10] = self.IDS[2]
+        atlas_image = tmp_path / "atlas.tiff"
+        atlas_label = tmp_path / "atlas_label.tiff"
+        ants.image_write(ants.from_numpy(label.astype(np.float32) * 10), str(atlas_image))
+        tifffile.imwrite(str(atlas_label), np.transpose(label, (2, 1, 0)))
+        csv = tmp_path / "regions.csv"
+        csv.write_text('id,name,acronym\n11,"Main olfactory bulb, layer A",MOB-a\n'
+                       '12,"olfactory nerve layer of main olfactory bulb",MOB-onl\n'
+                       '21,"Bulbocerebellar tract",bct\n91,"Accessory olfactory bulb, granular layer",AOBgr\n'
+                       '99,"Gone region",GONE\n',
+                       encoding="utf-8")
+        import nibabel as nib
+
+        sample = tmp_path / "sample"
+        (sample / "ch0_downsample").mkdir(parents=True)
+        nib.save(nib.Nifti1Image(np.zeros(shape, np.float32), np.eye(4)), sample / "ch0_downsample" / "volume.nii.gz")
+        return BidirectionalRegistration, atlas_image, atlas_label, csv, sample
+
+    def _make(self, cls, sample, atlas_image, atlas_label, csv, prefixes):
+        import json
+
+        config = sample / "config.json"
+        config.write_text(json.dumps({
+            "input": {"resolution_xyz": [1, 1, 1]},
+            "preprocessing": {"downsample": {"target_resolution_xyz": [1, 1, 1]}},
+            "registration": {"atlas_exclude_keywords": prefixes},
+        }), encoding="utf-8")
+        return cls(str(sample), "1", str(atlas_image), str(atlas_label), "0",
+                   original_shape=(16, 24, 20), density_cfg_path=str(csv), config_path=str(config))
+
+    def test_keyword_resolves_to_ids_present_in_the_annotation(self, tmp_path: Path):
+        from pipeline_modules.registration.label_codec import atlas_ids_matching
+
+        *_, csv, _sample = self._fixture(tmp_path)
+        # case-insensitive substring: every bulb layer, including the
+        # lowercase-named nerve layer and the accessory bulb, but never a
+        # tract that merely has "bulb" in its name
+        assert atlas_ids_matching(["olfactory bulb"], csv, (11, 12, 21, 91)).tolist() == [11, 12, 91]
+        assert atlas_ids_matching(["Main olfactory bulb"], csv, self.IDS).tolist() == [11, 12]   # substring, case-insensitive
+        assert atlas_ids_matching([], csv, self.IDS).size == 0
+        with pytest.raises(ValueError, match="Gone"):                    # in the CSV, not in this annotation
+            atlas_ids_matching(["Gone"], csv, self.IDS)
+        with pytest.raises(ValueError, match="Typo"):                    # a typo must not pass as excluded
+            atlas_ids_matching(["Typo"], csv, self.IDS)
+
+    def test_excluded_regions_are_removed_from_the_atlas_image_only(self, tmp_path: Path):
+        cls, atlas_image, atlas_label, csv, sample = self._fixture(tmp_path)
+        reg = self._make(cls, sample, atlas_image, atlas_label, csv, ["Main olfactory bulb"])
+
+        assert reg.excluded_atlas_ids.tolist() == [11, 12]
+        image = reg.atlas_image.numpy()
+        assert (image[1:7] == 0).all()                                   # both bulb layers
+        assert (image[7:10] == 210).all()                                 # the other region untouched
+        assert set(np.unique(np.asarray(reg.atlas_label.numpy(), dtype=int)).tolist()) == {0, 1, 2, 3}
+
+    def test_without_the_key_nothing_is_excluded(self, tmp_path: Path):
+        cls, atlas_image, atlas_label, csv, sample = self._fixture(tmp_path)
+        reg = self._make(cls, sample, atlas_image, atlas_label, csv, [])
+
+        assert reg.excluded_atlas_ids.size == 0
+        assert (reg.atlas_image.numpy()[1:4] == 110).all()
+
+    def test_upsampled_label_and_brain_mask_drop_the_excluded_regions(self, tmp_path: Path, monkeypatch):
+        import numpy as np
+        import zarr
+
+        cls, atlas_image, atlas_label, csv, sample = self._fixture(tmp_path)
+        reg = self._make(cls, sample, atlas_image, atlas_label, csv, ["Main olfactory bulb"])
+        reg.zarr_chunk_size = (4, 8, 8)
+
+        out = tmp_path / "label.zarr"
+        reg.upsample_label_chunked(reg.atlas_label, str(tmp_path / "unused"), label_id_lut=reg.atlas_label_id_lut,
+                                   zarr_output=out)
+        values, counts = np.unique(np.asarray(zarr.open_group(str(out), mode="r")["0"][:]), return_counts=True)
+        assert values.tolist() == [0, 21] and counts[1] > 0             # bulb ids never reach the output
+
+        captured = {}
+        import pipeline_modules.registration.ANTs_registration as module
+
+        monkeypatch.setattr(module, "write_brain_mask_ds_from_source",
+                            lambda mask, *a, **k: captured.update(mask=np.asarray(mask)))
+        import json as _json
+
+        (tmp_path / "original_shape.json").write_text(_json.dumps({"original_shape": [16, 24, 20]}), encoding="utf-8")
+        reg._write_ds_brain_mask_cache(reg.atlas_label, tmp_path / "unused.zarr")
+        source = captured["mask"]                                        # z, y, x
+        assert source.shape == (8, 12, 10)
+        assert not source[:, :, 1:7].any() and source[:, :, 7:10].all()
+
+
+    def test_hemisphere_label_is_cleared_where_the_label_has_no_region(self, tmp_path: Path, monkeypatch):
+        import pipeline_modules.registration.atlas_label_to_hemisphere as module
+        from pipeline_modules.registration.atlas_label_to_hemisphere import convert_hemisphere_from_transform
+
+        cls, atlas_image, atlas_label, csv, sample = self._fixture(tmp_path)
+        reg = self._make(cls, sample, atlas_image, atlas_label, csv, [])
+        written = {}
+        monkeypatch.setattr(module, "_upsample_hemi_and_write", lambda warped, *a, **k: written.update(warped=np.array(warped)) or np.array([1.0]))
+
+        def build(**extra):
+            written.clear()
+            convert_hemisphere_from_transform(sample, tmp_path / "hemi.zarr", atlas_label, transformlist=[],
+                                              fixed_image=reg.register_image, atlas_image=reg.atlas_image,
+                                              target_shape=(16, 24, 20), flip_axes=(), **extra)
+
+        build()
+        plain = written["warped"]
+        assert set(np.unique(plain).tolist()) <= {0, 1, 2} and (plain > 0).any()
+        label = np.where(plain == 2, 0, 7)                                    # a registered label without the right side
+        build(label_zyx=label)
+        masked = written["warped"]
+        assert set(np.unique(masked).tolist()) <= {0, 1}                      # the right side was cleared
+        np.testing.assert_array_equal(masked == 1, plain == 1)                # and nothing else changed
+        with pytest.raises(ValueError, match="differs from the warped hemisphere grid"):
+            build(label_zyx=label[:-1])

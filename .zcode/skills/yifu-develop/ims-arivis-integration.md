@@ -84,6 +84,14 @@ stub 位置：`C:\Program Files\arivis Deep Learning Trainer\Lib\site-packages\a
   注意归位到样本根。
 - zarr 与 `_run_manifest.json` 都**不存体素大小**：从 ims `DataSetInfo/Image` 的 ExtMax0/1/2 ÷
   Image X/Y/Z 算（attrs 是逐字符 `|S1` 数组，先 `b"".join(a).decode()`）。
+- **同一样本不同时期转的 zarr 形状可能不同**（2026-12-14 XMQ 批实录）：Imaris 把 HDF5 瓦片补到
+  128 体素倍数，`ims_to_zarr` 照 h5 数据集原样落盘 → L0 zarr 是补边形状（nao_A ch1 = 3200×8960×7552），
+  真实尺寸只在各层 `ImageSizeX/Y/Z` 属性里（也是逐字符 `|S1` 数组，7437×8854×3183）。配准标签链按
+  original_shape.json（= ImageSize 真实尺寸）上采样 → 信号网格与标签网格差几十~115 体素。补边带全零
+  （已实测 ch1 与 mask 三条带和=0），几何无平移，零填充对齐即严格正确。完整 main 流程（先转 ch1 后配准）
+  不踩坑：`_infer_original_shape` 走 ch1.zarr 元数据，两链同形状；**先配准、后补转 ch1**（预建输入的生产姿势）
+  才会分叉。统计模块 `region_signal_analysis_zarr_graph` 已放宽为标签/半球 ≤ 信号网格时自动零填充
+  （`tests/test_stats_shape_padding.py`）；新写跨网格工具照此办理，别再假设三输入同形状。
 
 | 场景 | 要点 |
 |---|---|

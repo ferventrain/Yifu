@@ -97,6 +97,11 @@
           "default": true,
           "description": "Before SyN, compare the sample brain mask with the atlas label mask over the 8 axis flips and auto-apply the detected AP/DV flip when the Dice gap is confident. ML is never auto-flipped (near-symmetric brain). An explicit non-default flip_atlas takes precedence. Writes qc/orientation_check.json."
         },
+        "atlas_exclude_keywords": {
+          "type": "list[string]",
+          "default": [],
+          "description": "Config key registration.atlas_exclude_keywords: atlas region name prefixes (region CSV) the sample does not have, e.g. ['Main olfactory bulb']. Removed from the atlas image before any registration stage and dropped from every label output, the factor-4 brain-mask cache and the left/right hemisphere label; a keyword that matches nothing raises."
+        },
         "orientation_confidence_min": {
           "type": "float",
           "default": 0.02,
@@ -436,6 +441,78 @@
           "description": "results/<sample>_spinal_segment_regions.csv legend-derived region CSV"
         }
       }
+    },
+    {
+      "id": "landmark_refine_ui",
+      "function": "pipeline_modules.registration.landmark_refine_ui.main",
+      "cli": "python -m pipeline_modules.registration.landmark_refine_ui --sample-dir <sample>",
+      "description": "Interactive landmark refinement of an existing registration (napari, run in the yifu env). Shows ch0 and the registered atlas label on the 25 um grid; the operator clicks pairs of points (where a labelled structure is now, where it should be) and the label layer follows immediately for the selected model: none, rigid / similarity / affine (whole brain), or local (only the neighbourhood of each landmark moves, radius in mm; the rest of the brain stays put), with per-landmark residuals and a leave-one-out check. Atlas regions in registration.atlas_exclude_keywords are not shown. Apply merges the correction through the queue. Use for damaged samples where every registration setting lands on the same wrong pose. GUI tool: not a queue job by itself.",
+      "prerequisites": [
+        "ch0_downsample/volume.nii.gz, transforms/ with fwd_* (and inv_* so the chain can be verified), original_shape.json",
+        "Label products of the automatic registration should already exist if Apply is expected to regenerate them"
+      ],
+      "inputs": {
+        "sample_dir": {
+          "type": "path",
+          "required": true,
+          "description": "Sample root directory"
+        },
+        "atlas_image": {
+          "type": "path",
+          "required": false
+        },
+        "atlas_label": {
+          "type": "path",
+          "required": false
+        }
+      },
+      "outputs": {
+        "landmark_pairs": "sample_dir/landmark_pairs.json, saved after every click ((z, y, x) voxel indices of the 25 um grid)"
+      }
+    },
+    {
+      "id": "landmark_correction",
+      "function": "pipeline_modules.registration.landmark_correction.apply_correction",
+      "cli": "python -m pipeline_modules.registration.landmark_correction apply --sample-dir <sample> --landmarks <pairs.json> [--model rigid|similarity|affine|local] [--radius-mm 0.5]",
+      "description": "Merge a landmark-fitted linear correction into the stored transform files (warp fields, or the affine files when there is no warp) and regenerate the label products. local builds a compact-support displacement (each pair moves only its neighbourhood, radius in mm, widened to twice the largest move) and needs warp fields. fit only prints residuals and the leave-one-out check; undo restores the transforms and label products from the backup. No file is added or renamed, so every transform consumer follows.",
+      "prerequisites": [
+        "An existing registration with a consistent forward/inverse transform pair: the command refuses (and changes nothing) when the two chains do not invert each other",
+        "Landmarks are (z, y, x) voxel indices of ch0_downsample/volume.nii.gz: [where the label is now, where it should be]; rigid and similarity need 3 pairs, affine needs 4 non-coplanar pairs"
+      ],
+      "inputs": {
+        "sample_dir": {
+          "type": "path",
+          "required": true,
+          "description": "Sample root directory"
+        },
+        "landmarks": {
+          "type": "path",
+          "required": true,
+          "description": "JSON file of point pairs"
+        },
+        "model": {
+          "type": "string",
+          "default": "affine",
+          "choices": [
+            "rigid",
+            "similarity",
+            "affine",
+            "local"
+          ]
+        },
+        "radius_mm": {
+          "type": "float",
+          "default": 0.5,
+          "description": "Neighbourhood radius of the local model (mm). Influence fades within about the radius; widened to twice the largest move, and a map that would fold is refused"
+        }
+      },
+      "outputs": {
+        "transforms": "sample_dir/transforms/*Warp.nii.gz (or *GenericAffine.mat), merged in place",
+        "labels": "upsampled_atlas_label.zarr, atlas_label_hemisphere.zarr and the factor-4 brain-mask cache are regenerated",
+        "record": "sample_dir/landmark_correction.json (pairs, matrix, residuals, numeric chain checks, backup path)",
+        "backup": "sample_dir/Temp/before_landmark_correction_<stamp>/ (original transforms and label products)"
+      },
+      "acceptance": "After merging, 400 random in-brain points are pushed through both chains: inverse error <= 0.1 vox, forward <= 0.25 vox, round trip <= 0.5 vox; otherwise the transforms are restored and nothing else is changed. The final label is resampled once from the atlas while the UI preview resamples twice, so they differ by one voxel at region edges (1.3% of voxels on the first real sample)."
     }
   ],
   "configuration_models": {

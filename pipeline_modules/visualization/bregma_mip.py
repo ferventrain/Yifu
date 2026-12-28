@@ -1,4 +1,26 @@
-"""Render coronal slab-MIP screenshots from a brain Zarr at bregma AP coordinates.
+"""Render slab-MIP screenshots from a brain Zarr at bregma-anchored atlas coordinates.
+
+``--plane`` picks the slab normal (default ``coronal``, the original behaviour).
+All planes follow the axis contract of ``atlas_slice.py`` (PLANE_TO_FIXED_AXIS /
+PLANE_TO_OUTPUT_AXES) and keep atlas index order in the image (row 0 top, col 0
+left):
+
+* ``coronal``: normal = atlas AP. Rows DV, cols ML; slab at ``--bregma-mm``.
+* ``sagittal``: normal = atlas ML. Rows DV (dorsal up), cols AP (anterior on
+  the LEFT). ``--bregma-mm`` is the ML offset from the atlas midline (atlas ML
+  index 228); 0 = midline.
+* ``horizontal``: normal = atlas DV. Rows AP (anterior at the TOP), cols ML in
+  the coronal columns' left/right direction. ``--bregma-mm`` is the DV offset
+  from the bregma DV level (atlas DV index 18); 0 = bregma level, positive
+  ventral.
+
+``--thickness-mm`` is always the slab thickness along the normal; positive
+``--bregma-mm`` lowers the AP index on coronal and raises the index on the
+other two axes (same ``bregma-mm`` convention as ``atlas_slice.py``). The
+planes are supported by ``--space atlas-band`` and ``--space atlas``;
+``--space native`` cuts the slab on the sample's own AP axis with a manual
+bregma anchor, which has no midline/DV reference, so it is coronal-only.
+Non-coronal PNGs carry A/P/D/V orientation letters just outside the image.
 
 The tool intentionally avoids re-running registration. Two spaces:
 
@@ -65,6 +87,95 @@ logger = logging.getLogger(__name__)
 DEFAULT_VOXEL_XYZ_UM = (1.8, 1.8, 2.0)
 # Same approximate Allen CCF 25 um bregma voxel as atlas_slice.py.
 DEFAULT_BREGMA_DV_AP_ML = (18, 216, 228)
+AXIS_NAMES_DV_AP_ML = ("DV", "AP", "ML")
+
+
+# ---------------------------------------------------------------------------
+# Imaging planes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlaneSpec:
+    """Which atlas axis is the slab normal and which are the image rows/cols.
+
+    ``axes`` is ``(rows, normal, cols)`` as indices into the atlas (DV, AP, ML)
+    triplet; native arrays are (z, y, x) = (DV, AP, ML), so the same indices
+    apply to both. The image keeps atlas index order (row 0 top, col 0 left);
+    atlas DV and AP indices increase ventral and posterior, so every plane is
+    already in its anatomical display orientation.
+    """
+
+    name: str
+    axes: tuple[int, int, int]  # (rows, normal, cols) into (DV, AP, ML) == (z, y, x)
+    offset_ref: str  # what --bregma-mm is measured from, e.g. "from midline"
+
+    @property
+    def normal(self) -> str:
+        """Slab-normal atlas axis name: "AP", "ML" or "DV"."""
+        return AXIS_NAMES_DV_AP_ML[self.axes[1]]
+
+    @property
+    def row_tag(self) -> str:
+        """Axis name for logs: z / ap / ml."""
+        return ("z", "ap", "ml")[self.axes[0]]
+
+    @property
+    def normal_tag(self) -> str:
+        return ("z", "ap", "ml")[self.axes[1]]
+
+    @property
+    def col_tag(self) -> str:
+        return ("z", "ap", "ml")[self.axes[2]]
+
+
+PLANES = {
+    "coronal": PlaneSpec("coronal", (0, 1, 2), "bregma AP"),
+    "sagittal": PlaneSpec("sagittal", (0, 2, 1), "from midline"),
+    "horizontal": PlaneSpec("horizontal", (1, 0, 2), "from bregma DV level"),
+}
+# plane -> (top, bottom, left, right) orientation letters; None = not labelled.
+# Anatomical left/right is left off: the annotation carries no hemisphere ids.
+ORIENTATION_LETTERS = {
+    "sagittal": ("D", "V", "A", "P"),
+    "horizontal": ("A", "P", None, None),
+}
+
+
+def resolve_plane(plane: str | PlaneSpec) -> PlaneSpec:
+    if isinstance(plane, PlaneSpec):
+        return plane
+    try:
+        return PLANES[str(plane).strip().lower()]
+    except KeyError:
+        raise ValueError(f"plane must be one of {sorted(PLANES)}, got {plane!r}") from None
+
+
+def plane_slab_center(spec: PlaneSpec, coordinate_mm: float, *, atlas_res_um: float = 25.0) -> float:
+    """Atlas index of the slab centre along the plane normal.
+
+    ``bregma-mm`` convention of ``atlas_slice.py``: anterior positive (lower AP
+    index) for coronal; for the other planes the offset from the atlas anchor
+    on the normal axis (sagittal ML index 228 = midline, horizontal DV index 18
+    = bregma DV level) with positive = higher index.
+    """
+    sign = -1.0 if spec.axes[1] == 1 else 1.0
+    return DEFAULT_BREGMA_DV_AP_ML[spec.axes[1]] + sign * float(coordinate_mm) * 1000.0 / atlas_res_um
+
+
+def plane_label_slice(volume: np.ndarray, plane: str | PlaneSpec, index: int) -> np.ndarray:
+    """Atlas (DV, AP, ML) label volume cut at ``index`` on the plane normal.
+
+    Returns ``(rows, cols)`` for that plane. Rows are always the lower of the
+    two in-plane axes (see ``PLANES``), so dropping the normal axis already
+    gives the image orientation.
+    """
+    rows_axis, normal_axis, cols_axis = resolve_plane(plane).axes
+    if not rows_axis < cols_axis:
+        raise ValueError(f"{plane} does not keep atlas axis order in its image")
+    key: list[slice | int] = [slice(None)] * 3
+    key[normal_axis] = int(index)
+    return np.asarray(volume[tuple(key)])
 
 
 class AnchorError(RuntimeError):
@@ -1121,13 +1232,18 @@ def resolve_display_vmax(mip: np.ndarray, *, percentile: float, explicit: float 
 
 @dataclass(frozen=True)
 class AtlasSlabGeometry:
-    """Fine sampling grid of an atlas-space coronal slab, in atlas voxel units."""
+    """Fine sampling grid of an atlas-space slab, in atlas voxel units.
 
-    dv: np.ndarray  # (n_rows,) atlas DV positions, 0..n_dv-1
-    ml: np.ndarray  # (n_cols,) atlas ML positions
-    ap: np.ndarray  # (n_planes,) atlas AP positions spanning the slab thickness
-    coarse_ap: np.ndarray  # integer atlas AP planes mapped through the transforms
-    ap_center: float
+    Field names are roles: ``rows``/``cols`` are the image axes of the plane
+    (DV/ML for coronal, DV/AP sagittal, AP/ML horizontal) and ``normal`` the
+    slab-normal axis (AP, ML or DV).
+    """
+
+    rows: np.ndarray  # (n_rows,) atlas positions on the plane's row axis, 0..n-1
+    cols: np.ndarray  # (n_cols,) atlas positions on the plane's column axis
+    normal: np.ndarray  # (n_planes,) atlas positions spanning the slab thickness
+    coarse_normal: np.ndarray  # integer atlas planes mapped through the transforms
+    normal_center: float
 
 
 def atlas_slab_geometry(
@@ -1136,54 +1252,59 @@ def atlas_slab_geometry(
     thickness_mm: float,
     pitch_um: float,
     atlas_shape_dv_ap_ml: tuple[int, int, int],
-    bregma_dv_ap_ml: tuple[int, int, int] = DEFAULT_BREGMA_DV_AP_ML,
     atlas_res_um: float = 25.0,
+    plane: str | PlaneSpec = "coronal",
 ) -> AtlasSlabGeometry:
-    n_dv, n_ap, n_ml = atlas_shape_dv_ap_ml
+    spec = resolve_plane(plane)
+    rows_axis, normal_axis, cols_axis = spec.axes
     if thickness_mm <= 0:
         raise ValueError(f"--thickness-mm must be positive, got {thickness_mm}")
     if pitch_um <= 0:
         raise ValueError(f"pitch must be positive, got {pitch_um}")
-    # Anterior is positive bregma mm and anterior atlas AP indices are lower.
-    ap_center = float(bregma_dv_ap_ml[1]) - float(bregma_mm) * 1000.0 / atlas_res_um
+    normal_center = plane_slab_center(spec, bregma_mm, atlas_res_um=atlas_res_um)
     half_vox = thickness_mm * 1000.0 / 2.0 / atlas_res_um
-    ap_lo, ap_hi = ap_center - half_vox, ap_center + half_vox
-    if ap_hi < 0 or ap_lo > n_ap - 1:
+    n_lo, n_hi = normal_center - half_vox, normal_center + half_vox
+    n_normal = atlas_shape_dv_ap_ml[normal_axis]
+    if n_hi < 0 or n_lo > n_normal - 1:
         raise AnchorError(
-            f"Bregma {bregma_mm:+.2f} mm maps to atlas AP index {ap_center:.1f}, "
-            f"outside 0..{n_ap - 1}"
+            f"Bregma {bregma_mm:+.2f} mm maps to atlas {spec.normal} index {normal_center:.1f}, "
+            f"outside 0..{n_normal - 1}"
         )
-    if ap_lo < 0 or ap_hi > n_ap - 1:
-        logger.warning("Slab extends past the atlas AP axis for bregma %+.2f; clipping.", bregma_mm)
-    n_rows = int(math.floor((n_dv - 1) * atlas_res_um / pitch_um)) + 1
-    n_cols = int(math.floor((n_ml - 1) * atlas_res_um / pitch_um)) + 1
+    if n_lo < 0 or n_hi > n_normal - 1:
+        logger.warning("Slab extends past the atlas %s axis for bregma %+.2f; clipping.", spec.normal, bregma_mm)
+    n_rows_a, n_cols_a = atlas_shape_dv_ap_ml[rows_axis], atlas_shape_dv_ap_ml[cols_axis]
+    n_rows = int(math.floor((n_rows_a - 1) * atlas_res_um / pitch_um)) + 1
+    n_cols = int(math.floor((n_cols_a - 1) * atlas_res_um / pitch_um)) + 1
     thickness_um = thickness_mm * 1000.0
     n_planes = max(2, int(math.ceil(thickness_um / pitch_um)) + 1)
-    dv = np.arange(n_rows, dtype=np.float64) * pitch_um / atlas_res_um
-    ml = np.arange(n_cols, dtype=np.float64) * pitch_um / atlas_res_um
-    ap = np.linspace(ap_lo, ap_hi, n_planes)
-    coarse_ap = np.unique(np.clip(np.rint(ap), 0, n_ap - 1).astype(np.int64))
-    return AtlasSlabGeometry(dv=dv, ml=ml, ap=ap, coarse_ap=coarse_ap, ap_center=ap_center)
+    rows = np.arange(n_rows, dtype=np.float64) * pitch_um / atlas_res_um
+    cols = np.arange(n_cols, dtype=np.float64) * pitch_um / atlas_res_um
+    normal = np.linspace(n_lo, n_hi, n_planes)
+    coarse_normal = np.unique(np.clip(np.rint(normal), 0, n_normal - 1).astype(np.int64))
+    return AtlasSlabGeometry(
+        rows=rows, cols=cols, normal=normal, coarse_normal=coarse_normal, normal_center=normal_center
+    )
 
 
 def interp_coarse_to_fine(
     coarse: np.ndarray,
     *,
-    coarse_ap: np.ndarray,
+    coarse_normal: np.ndarray,
     geometry: AtlasSlabGeometry,
 ) -> np.ndarray:
     """Upsample a per-plane quantity from the coarse atlas grid to the fine slab grid.
 
-    ``coarse`` has shape ``(n_dv, len(coarse_ap), n_ml)`` — axis order (DV, AP,
-    ML), matching ``meshgrid(dv, coarse_ap, ml, indexing="ij")``; the result has
-    shape ``(n_rows, n_planes, n_cols)``. Linear interpolation is exact here
-    because the SyN deformation is smooth far below the 25 um coarse spacing.
+    ``coarse`` has shape ``(n_rows, len(coarse_normal), n_cols)`` -- axis order
+    (rows, normal, cols), matching ``meshgrid(geometry.rows, normal_coord,
+    geometry.cols, indexing="ij")``; the result has shape ``(n_rows, n_planes,
+    n_cols)``. Linear interpolation is exact here because the SyN deformation is
+    smooth far below the 25 um coarse spacing.
     """
     from scipy import ndimage as ndi
 
-    ap_coord = np.interp(geometry.ap, coarse_ap, np.arange(len(coarse_ap), dtype=np.float64))
-    dv_g, ap_g, ml_g = np.meshgrid(geometry.dv, ap_coord, geometry.ml, indexing="ij")
-    coords = [np.asarray(c, dtype=np.float32) for c in (dv_g, ap_g, ml_g)]
+    normal_coord = np.interp(geometry.normal, coarse_normal, np.arange(len(coarse_normal), dtype=np.float64))
+    row_g, normal_g, col_g = np.meshgrid(geometry.rows, normal_coord, geometry.cols, indexing="ij")
+    coords = [np.asarray(c, dtype=np.float32) for c in (row_g, normal_g, col_g)]
     return ndi.map_coordinates(np.asarray(coarse, dtype=np.float32), coords, order=1, mode="nearest")
 
 
@@ -1464,71 +1585,151 @@ def resolve_atlas_native_mapper(
 # ---------------------------------------------------------------------------
 
 
-def _atlas_surface_grid(
+def plane_surface_grid(
     mapper: AtlasNativeMapper,
+    plane: str | PlaneSpec,
     *,
     atlas_shape_dv_ap_ml: tuple[int, int, int],
-    ap_index: float,
+    normal_index: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Native (z, y, x) coordinates of one atlas coronal surface's (DV, ML) grid."""
-    n_dv_a, _n_ap_a, n_ml_a = atlas_shape_dv_ap_ml
-    dv_g, ml_g = np.meshgrid(
-        np.arange(n_dv_a, dtype=np.float64),
-        np.arange(n_ml_a, dtype=np.float64),
+    """Native (z, y, x) coordinates of one in-plane atlas grid of ``plane``.
+
+    The grid spans the plane's row and column atlas axes at ``normal_index`` on
+    its normal axis (a coronal surface is the (DV, ML) grid at one AP index);
+    each returned array has shape ``(n_rows_atlas, n_cols_atlas)``.
+    """
+    rows_axis, normal_axis, cols_axis = resolve_plane(plane).axes
+    row_g, col_g = np.meshgrid(
+        np.arange(atlas_shape_dv_ap_ml[rows_axis], dtype=np.float64),
+        np.arange(atlas_shape_dv_ap_ml[cols_axis], dtype=np.float64),
         indexing="ij",
     )
-    ap_g = np.full(dv_g.shape, float(ap_index))
-    return mapper.map(dv_g, ap_g, ml_g)
+    coords: list[np.ndarray] = [None, None, None]  # type: ignore[list-item]
+    coords[rows_axis] = row_g
+    coords[normal_axis] = np.full(row_g.shape, float(normal_index))
+    coords[cols_axis] = col_g
+    return mapper.map(coords[0], coords[1], coords[2])
 
 
-def _atlas_surface_y_field(
+def plane_normal_field(
     mapper: AtlasNativeMapper,
+    plane: str | PlaneSpec,
     *,
     atlas_shape_dv_ap_ml: tuple[int, int, int],
-    ap_index: float,
+    normal_index: float,
     native_shape_zyx: tuple[int, int, int],
     subsample: int = 8,
 ) -> np.ndarray:
-    """Native y (AP) height field of one warped atlas coronal surface.
+    """Native height field of one warped atlas surface along the plane normal.
 
-    Maps the full atlas (DV, ML) grid at ``ap_index`` through the transforms
-    and interpolates the resulting native y coordinates onto the native
-    (z=DV, x=ML) pixel grid: scattered linear interpolation on a decimated
-    grid (the deformation is smooth far below ``subsample`` voxels), refined
-    bilinearly to full resolution. NaN marks pixels outside the mapped atlas
-    footprint.
+    Maps the in-plane atlas grid at ``normal_index`` through the transforms and
+    interpolates the resulting native normal-axis coordinate (AP -> y, ML -> x,
+    DV -> z) onto the native pixel grid spanned by the other two axes: scattered
+    linear interpolation on a decimated grid (the deformation is smooth far
+    below ``subsample`` voxels), refined bilinearly to full resolution. NaN
+    marks pixels outside the mapped atlas footprint.
     """
-    from scipy.interpolate import griddata
     from scipy import ndimage as ndi
+    from scipy.interpolate import griddata
 
-    z_s, y_s, x_s = _atlas_surface_grid(
-        mapper, atlas_shape_dv_ap_ml=atlas_shape_dv_ap_ml, ap_index=ap_index
+    spec = resolve_plane(plane)
+    rows_axis, normal_axis, cols_axis = spec.axes
+    native_xyz = plane_surface_grid(
+        mapper, spec, atlas_shape_dv_ap_ml=atlas_shape_dv_ap_ml, normal_index=normal_index
     )
-    points = np.column_stack([z_s.ravel(), x_s.ravel()])
-    values = y_s.ravel()
+    points = np.column_stack([native_xyz[rows_axis].ravel(), native_xyz[cols_axis].ravel()])
+    values = native_xyz[normal_axis].ravel()
 
-    n_z, _n_y, n_x = native_shape_zyx
-    tz = (np.arange(int(np.ceil(n_z / subsample)), dtype=np.float64) + 0.5) * subsample - 0.5
-    tx = (np.arange(int(np.ceil(n_x / subsample)), dtype=np.float64) + 0.5) * subsample - 0.5
-    tz_g, tx_g = np.meshgrid(tz, tx, indexing="ij")
-    coarse = griddata(points, values, (tz_g, tx_g), method="linear")
+    n_row, n_col = native_shape_zyx[rows_axis], native_shape_zyx[cols_axis]
+    t_row = (np.arange(int(np.ceil(n_row / subsample)), dtype=np.float64) + 0.5) * subsample - 0.5
+    t_col = (np.arange(int(np.ceil(n_col / subsample)), dtype=np.float64) + 0.5) * subsample - 0.5
+    tr_g, tc_g = np.meshgrid(t_row, t_col, indexing="ij")
+    coarse = griddata(points, values, (tr_g, tc_g), method="linear")
     if coarse is None or np.isnan(coarse).all():
         raise AnchorError(
-            f"Atlas surface at AP index {ap_index:.1f} maps entirely outside the zarr grid"
+            f"Atlas surface at {spec.normal} index {normal_index:.1f} maps entirely outside the zarr grid"
         )
     valid_c = ~np.isnan(coarse)
-    filled = np.where(valid_c, coarse, griddata(points, values, (tz_g, tx_g), method="nearest"))
+    filled = np.where(valid_c, coarse, griddata(points, values, (tr_g, tc_g), method="nearest"))
 
-    fine_z = ((np.arange(n_z, dtype=np.float32) + 0.5) / subsample - 0.5).astype(np.float32)
-    fine_x = ((np.arange(n_x, dtype=np.float32) + 0.5) / subsample - 0.5).astype(np.float32)
-    fz_g, fx_g = np.meshgrid(fine_z, fine_x, indexing="ij")
-    coords = np.stack([fz_g, fx_g])
+    fine_row = ((np.arange(n_row, dtype=np.float32) + 0.5) / subsample - 0.5).astype(np.float32)
+    fine_col = ((np.arange(n_col, dtype=np.float32) + 0.5) / subsample - 0.5).astype(np.float32)
+    fr_g, fc_g = np.meshgrid(fine_row, fine_col, indexing="ij")
+    coords = np.stack([fr_g, fc_g])
     field = ndi.map_coordinates(filled.astype(np.float32), coords, order=1, mode="nearest")
     inside = ndi.map_coordinates(
         valid_c.astype(np.float32), coords, order=1, mode="constant", cval=0.0
     ) > 0.999
     field[~inside] = np.nan
     return field
+
+
+def band_mip_window_max(
+    arrays,
+    *,
+    win_lo: np.ndarray,
+    win_hi: np.ndarray,
+    plane: str | PlaneSpec = "coronal",
+    row_block: int = 256,
+    col_block: int = 1536,
+) -> list[np.ndarray]:
+    """Band MIP over per-pixel curved windows along the plane's native normal.
+
+    ``win_lo``/``win_hi`` bound each output pixel's own window on the native
+    normal axis (NaN = no window); rows/cols are the plane's other two native
+    axes (coronal: DV x ML with windows on AP). The image is processed in
+    (rows, cols) tiles aligned to the zarr chunk grid; each tile reads the one
+    normal-axis band covering all its windows, zeroes outside-window voxels in
+    place and maxes every pixel over its own window -- native voxels throughout,
+    no resampling. Tiles run serially: zarr's sync API funnels concurrent
+    getitems through one global loop, so a thread pool only serializes (and
+    defeats zarr's internal chunk parallelism).
+    """
+    import time
+
+    spec = resolve_plane(plane)
+    rows_axis, normal_axis, cols_axis = spec.axes
+    shape0 = tuple(int(v) for v in arrays[0].shape)
+    n_row, n_norm, n_col = shape0[rows_axis], shape0[normal_axis], shape0[cols_axis]
+
+    def block_key(r0, r1, p0, p1, c0, c1) -> tuple[slice, slice, slice]:
+        """(z, y, x) index of one tile's full normal band, in native axis order."""
+        key: list[slice] = [slice(None)] * 3
+        key[rows_axis] = slice(r0, r1)
+        key[normal_axis] = slice(p0, p1)
+        key[cols_axis] = slice(c0, c1)
+        return tuple(key)
+
+    outs = [np.zeros((n_row, n_col), dtype=np.result_type(a.dtype, np.uint16)) for a in arrays]
+    tiles = [
+        (r0, min(r0 + int(row_block), n_row), c0, min(c0 + int(col_block), n_col))
+        for r0 in range(0, n_row, int(row_block))
+        for c0 in range(0, n_col, int(col_block))
+    ]
+    t_start = time.perf_counter()
+    for n_done, (r0, r1, c0, c1) in enumerate(tiles):
+        lo_f = win_lo[r0:r1, c0:c1]
+        hi_f = win_hi[r0:r1, c0:c1]
+        if np.isfinite(lo_f).any():
+            blo = max(0, int(np.floor(np.nanmin(lo_f))) - 1)
+            bhi = min(n_norm, int(np.ceil(np.nanmax(hi_f))) + 2)
+            if bhi > blo:
+                pp = np.arange(blo, bhi, dtype=np.float32)[None, :, None]
+                with np.errstate(invalid="ignore"):
+                    mask = (pp >= lo_f[:, None, :]) & (pp <= hi_f[:, None, :])
+                off = ~mask
+                for out, arr in zip(outs, arrays):
+                    block = np.asarray(arr[block_key(r0, r1, blo, bhi, c0, c1)])
+                    if normal_axis != 1:
+                        block = np.moveaxis(block, normal_axis, 1)  # -> (rows, normal, cols)
+                    block[off] = 0
+                    out[r0:r1, c0:c1] = block.max(axis=1)
+        if n_done % 10 == 9 or n_done == len(tiles) - 1:
+            logger.info(
+                "band MIP tile %d/%d (%s %d, %s %d) after %.1fs",
+                n_done + 1, len(tiles), spec.row_tag, r0, spec.col_tag, c0, time.perf_counter() - t_start,
+            )
+    return outs
 
 
 def band_mip_per_pixel(
@@ -1539,64 +1740,28 @@ def band_mip_per_pixel(
     dv_block: int = 256,
     ml_block: int = 1536,
 ) -> list[np.ndarray]:
-    """Coronal MIP over per-pixel curved AP windows; rows = DV, cols = ML.
-
-    ``y_win_lo``/``y_win_hi`` bound each (DV, ML) pixel's own AP window (NaN =
-    no window). The image is processed in (DV, ML) tiles aligned to the zarr
-    chunk grid; each tile reads the one AP band covering all its windows,
-    zeroes outside-window voxels in place and maxes every pixel over its own
-    window -- native voxels throughout, no resampling. Tiles run serially:
-    zarr's sync API funnels concurrent getitems through one global loop, so a
-    thread pool only serializes (and defeats zarr's internal chunk
-    parallelism).
-    """
-    import time
-
-    shape0 = tuple(int(v) for v in arrays[0].shape)
-    n_z, n_y, n_x = shape0
-    outs = [np.zeros((n_z, n_x), dtype=np.result_type(a.dtype, np.uint16)) for a in arrays]
-    tiles = [
-        (r0, min(r0 + int(dv_block), n_z), c0, min(c0 + int(ml_block), n_x))
-        for r0 in range(0, n_z, int(dv_block))
-        for c0 in range(0, n_x, int(ml_block))
-    ]
-    t_start = time.perf_counter()
-    for n_done, (r0, r1, c0, c1) in enumerate(tiles):
-        lo_f = y_win_lo[r0:r1, c0:c1]
-        hi_f = y_win_hi[r0:r1, c0:c1]
-        if np.isfinite(lo_f).any():
-            blo = max(0, int(np.floor(np.nanmin(lo_f))) - 1)
-            bhi = min(n_y, int(np.ceil(np.nanmax(hi_f))) + 2)
-            if bhi > blo:
-                yy = np.arange(blo, bhi, dtype=np.float32)[None, :, None]
-                with np.errstate(invalid="ignore"):
-                    mask = (yy >= lo_f[:, None, :]) & (yy <= hi_f[:, None, :])
-                off = ~mask
-                for out, arr in zip(outs, arrays):
-                    block = np.asarray(arr[r0:r1, blo:bhi, c0:c1])
-                    block[off] = 0
-                    out[r0:r1, c0:c1] = block.max(axis=1)
-        if n_done % 10 == 9 or n_done == len(tiles) - 1:
-            logger.info(
-                "band MIP tile %d/%d (z %d, ml %d) after %.1fs",
-                n_done + 1, len(tiles), r0, c0, time.perf_counter() - t_start,
-            )
-    return outs
+    """Coronal band MIP: rows = DV, cols = ML; each row maxes its own (tilted) AP window."""
+    return band_mip_window_max(
+        arrays, win_lo=y_win_lo, win_hi=y_win_hi, plane="coronal",
+        row_block=dv_block, col_block=ml_block,
+    )
 
 
-def _atlas_lines_to_native_mm(
+def atlas_lines_to_native_mm(
     lines: list[np.ndarray],
-    z_surface: np.ndarray,
-    x_surface: np.ndarray,
+    row_surface: np.ndarray,
+    col_surface: np.ndarray,
     *,
+    plane: str | PlaneSpec = "coronal",
     atlas_res_um: float,
-    vox_ml_um: float,
-    vox_dv_um: float,
+    row_vox_um: float,
+    col_vox_um: float,
 ) -> list[np.ndarray]:
     """Map atlas-space boundary lines (mm) onto the native grid via the surface map.
 
-    ``z_surface``/``x_surface`` are the native coordinates of the atlas (DV,
-    ML) grid on the same coronal surface; line points are converted back to
+    ``row_surface``/``col_surface`` are the native coordinates of the atlas
+    in-plane grid on the slab's mid-surface (:func:`plane_surface_grid`); line
+    points (x = col mm, y = row mm from the slice corner) are converted back to
     atlas voxel coordinates, bilinearly resampled onto the native grid, and
     expressed in mm from the native slice corner -- the same convention as
     ``label_boundary_lines_mm`` output, ready for ``render_bregma_png``.
@@ -1604,55 +1769,57 @@ def _atlas_lines_to_native_mm(
     from scipy import ndimage as ndi
 
     vox_mm = atlas_res_um / 1000.0
-    n_dv_a, n_ml_a = z_surface.shape
+    n_rows_a, n_cols_a = row_surface.shape
     out: list[np.ndarray] = []
     for ln in lines:
-        dv_vox = np.clip(ln[:, 1] / vox_mm, 0.0, n_dv_a - 1.0)
-        ml_vox = np.clip(ln[:, 0] / vox_mm, 0.0, n_ml_a - 1.0)
-        z_i = ndi.map_coordinates(z_surface, [dv_vox, ml_vox], order=1, mode="nearest")
-        x_i = ndi.map_coordinates(x_surface, [dv_vox, ml_vox], order=1, mode="nearest")
-        out.append(np.column_stack([x_i * vox_ml_um / 1000.0, z_i * vox_dv_um / 1000.0]))
+        row_vox = np.clip(ln[:, 1] / vox_mm, 0.0, n_rows_a - 1.0)
+        col_vox = np.clip(ln[:, 0] / vox_mm, 0.0, n_cols_a - 1.0)
+        row_i = ndi.map_coordinates(row_surface, [row_vox, col_vox], order=1, mode="nearest")
+        col_i = ndi.map_coordinates(col_surface, [row_vox, col_vox], order=1, mode="nearest")
+        out.append(np.column_stack([col_i * col_vox_um / 1000.0, row_i * row_vox_um / 1000.0]))
     return out
 
 
 def regrid_band_mip_to_atlas(
     mip: np.ndarray,
-    z_surface: np.ndarray,
-    x_surface: np.ndarray,
+    row_surface: np.ndarray,
+    col_surface: np.ndarray,
     *,
     atlas_shape_dv_ap_ml: tuple[int, int, int],
     atlas_res_um: float,
     pitch_um: float,
+    plane: str | PlaneSpec = "coronal",
 ) -> np.ndarray:
-    """Regrid a native-grid band MIP onto the standard atlas coronal grid.
+    """Regrid a native-grid band MIP onto the standard atlas grid of its plane.
 
     Project first, regrid after: the band MIP already holds native-resolution
     detail, so moving it into upright atlas space is a single 2D bilinear
-    resampling -- every atlas-grid pixel looks up its native (z, x) position on
-    the warped mid-surface (``z_surface``/``x_surface`` on the atlas (DV, ML)
-    grid) and samples the MIP there. Isotropic ``pitch_um`` output; pixels
-    mapping outside the native grid are zero.
+    resampling -- every atlas-grid pixel looks up its native (row, col) position
+    on the warped mid-surface (``row_surface``/``col_surface`` on the atlas
+    in-plane grid) and samples the MIP there. Isotropic ``pitch_um`` output;
+    pixels mapping outside the native grid are zero.
     """
     from scipy import ndimage as ndi
 
-    n_dv_a, _n_ap_a, n_ml_a = atlas_shape_dv_ap_ml
-    n_rows = int(np.floor((n_dv_a - 1) * atlas_res_um / pitch_um)) + 1
-    n_cols = int(np.floor((n_ml_a - 1) * atlas_res_um / pitch_um)) + 1
-    dv_f = np.arange(n_rows, dtype=np.float32) * (pitch_um / atlas_res_um)
-    ml_f = np.arange(n_cols, dtype=np.float32) * (pitch_um / atlas_res_um)
-    dv_g, ml_g = np.meshgrid(dv_f, ml_f, indexing="ij")
-    z_i = ndi.map_coordinates(
-        np.asarray(z_surface, dtype=np.float32), [dv_g, ml_g], order=1, mode="nearest"
+    rows_axis, _normal_axis, cols_axis = resolve_plane(plane).axes
+    n_rows_a, n_cols_a = atlas_shape_dv_ap_ml[rows_axis], atlas_shape_dv_ap_ml[cols_axis]
+    n_rows = int(np.floor((n_rows_a - 1) * atlas_res_um / pitch_um)) + 1
+    n_cols = int(np.floor((n_cols_a - 1) * atlas_res_um / pitch_um)) + 1
+    row_f = np.arange(n_rows, dtype=np.float32) * (pitch_um / atlas_res_um)
+    col_f = np.arange(n_cols, dtype=np.float32) * (pitch_um / atlas_res_um)
+    row_g, col_g = np.meshgrid(row_f, col_f, indexing="ij")
+    row_i = ndi.map_coordinates(
+        np.asarray(row_surface, dtype=np.float32), [row_g, col_g], order=1, mode="nearest"
     )
-    x_i = ndi.map_coordinates(
-        np.asarray(x_surface, dtype=np.float32), [dv_g, ml_g], order=1, mode="nearest"
+    col_i = ndi.map_coordinates(
+        np.asarray(col_surface, dtype=np.float32), [row_g, col_g], order=1, mode="nearest"
     )
-    n_z, n_x = mip.shape
-    valid = (z_i >= 0) & (z_i <= n_z - 1) & (x_i >= 0) & (x_i <= n_x - 1)
-    zc = np.clip(z_i, 0, n_z - 1)
-    xc = np.clip(x_i, 0, n_x - 1)
+    n_row, n_col = mip.shape
+    valid = (row_i >= 0) & (row_i <= n_row - 1) & (col_i >= 0) & (col_i <= n_col - 1)
+    row_c = np.clip(row_i, 0, n_row - 1)
+    col_c = np.clip(col_i, 0, n_col - 1)
     out = ndi.map_coordinates(
-        np.asarray(mip, dtype=np.float32), [zc, xc], order=1, mode="constant", cval=0.0
+        np.asarray(mip, dtype=np.float32), [row_c, col_c], order=1, mode="constant", cval=0.0
     )
     out[~valid] = 0.0
     return out.astype(np.result_type(mip.dtype, np.uint16))
@@ -1677,6 +1844,23 @@ class RenderMeta:
     zarr_path: Path
     level: int
     atlas_panel: str = ""
+    plane: str = "coronal"  # non-coronal planes retitle the PNG and add A/P/D/V letters
+
+
+def _draw_orientation_labels(ax, plane: str, *, fontsize: float, gap_pt: float = 6.0) -> None:
+    """A/P/D/V letters just outside the image edges of a non-coronal plane."""
+    top, bottom, left, right = ORIENTATION_LETTERS.get(plane, (None, None, None, None))
+    for text, xy, xytext, ha, va in (
+        (top, (0.0, 1.0), (0.0, gap_pt), "left", "bottom"),
+        (bottom, (0.0, 0.0), (0.0, -gap_pt), "left", "top"),
+        (left, (0.0, 0.5), (-gap_pt, 0.0), "right", "center"),
+        (right, (1.0, 0.5), (gap_pt, 0.0), "left", "center"),
+    ):
+        if text:
+            ax.annotate(
+                text, xy=xy, xycoords="axes fraction", xytext=xytext, textcoords="offset points",
+                ha=ha, va=va, color="white", fontsize=fontsize, fontweight="bold", annotation_clip=False,
+            )
 
 
 def render_bregma_png(
@@ -1742,8 +1926,10 @@ def render_bregma_png(
             aspect="auto" if full_scale else "equal",
         )
     else:
+        # Single channel: a plain colour name (--cmap green) must give the same
+        # black->colour ramp the multi-channel composer builds, not reach imshow raw.
         ax.imshow(
-            image, cmap=cmap, vmin=0.0, vmax=meta.vmax,
+            image, cmap=_channel_colormap(cmap), vmin=0.0, vmax=meta.vmax,
             extent=(0, extent_ml_mm, extent_dv_mm, 0), interpolation="nearest",
             aspect="auto" if full_scale else "equal",
         )
@@ -1778,21 +1964,34 @@ def render_bregma_png(
                 )
     _draw_scale_bar(ax, extent_ml_mm, extent_dv_mm)
 
-    ax.set_title(
-        f"Bregma AP {meta.bregma_mm:+.2f} mm  |  slab {meta.thickness_mm:.2f} mm",
-        color="white", fontsize=11 * font_scale,
-    )
+    if meta.plane == "coronal":
+        title = f"Bregma AP {meta.bregma_mm:+.2f} mm  |  slab {meta.thickness_mm:.2f} mm"
+        anchor_line = (
+            f"anchor: {meta.anchor.source} (AP idx {meta.anchor.index / scale:.0f}, "
+            f"anterior={meta.anchor.anterior})  tilt {meta.tilt_deg:+.1f} deg  "
+            f"window AP [{meta.ap_lo}, {meta.ap_hi}]"
+        )
+    else:
+        spec = resolve_plane(meta.plane)
+        title = (
+            f"{spec.name.capitalize()}  |  {spec.normal} {meta.bregma_mm:+.2f} mm {spec.offset_ref}"
+            f"  |  slab {meta.thickness_mm:.2f} mm"
+        )
+        anchor_line = (
+            f"anchor: {meta.anchor.source}  window {spec.normal} [{meta.ap_lo}, {meta.ap_hi}] "
+            f"(native {spec.normal_tag} index)"
+        )
+    ax.set_title(title, color="white", fontsize=11 * font_scale)
     ax.text(
         0.5, -0.04,
         (
-            f"anchor: {meta.anchor.source} (AP idx {meta.anchor.index / scale:.0f}, "
-            f"anterior={meta.anchor.anterior})  tilt {meta.tilt_deg:+.1f} deg  "
-            f"window AP [{meta.ap_lo}, {meta.ap_hi}]\n"
+            anchor_line + "\n"
             f"voxel {meta.voxel_xyz_um} um ({meta.voxel_source})  level {meta.level}  "
             f"vmax={meta.vmax:.0f}  {meta.zarr_path.name}"
         ),
         transform=ax.transAxes, ha="center", va="top", color="0.75", fontsize=7 * font_scale,
     )
+    _draw_orientation_labels(ax, meta.plane, fontsize=9 * font_scale)
 
     if atlas_slice_image is not None:
         from pipeline_modules.visualization.atlas_slice import _add_lines, _label_contour_lines
@@ -1852,7 +2051,9 @@ def render_atlas_slab_png(
     flip_ml: bool = False,
     pool_factor: int = 1,
     dpi: int = 200,
+    plane: str = "coronal",
 ) -> Path:
+    spec = PLANES[resolve_plane(plane).name]
     if pool_factor > 1:
         mips = [_max_pool(m, pool_factor) for m in mips]
     image = _compose_rgb(mips, cmaps, vmaxs)
@@ -1866,8 +2067,9 @@ def render_atlas_slab_png(
     bg = "black"
     fg = "white"
     n_dv, n_ap, n_ml = atlas_shape_dv_ap_ml
-    extent_ml_mm = n_ml * atlas_res_um / 1000.0
-    extent_dv_mm = n_dv * atlas_res_um / 1000.0
+    # image extents: columns then rows (ML x DV for coronal)
+    extent_ml_mm = atlas_shape_dv_ap_ml[spec.axes[2]] * atlas_res_um / 1000.0
+    extent_dv_mm = atlas_shape_dv_ap_ml[spec.axes[0]] * atlas_res_um / 1000.0
     aspect = extent_ml_mm / max(extent_dv_mm, 1e-6)
     panel_h = 8.0
     fig_w = panel_h * aspect + max(panel_h * aspect * 0.35, 2.5)
@@ -1906,20 +2108,27 @@ def render_atlas_slab_png(
         for p, cmap, vmax in zip(zarr_paths, cmaps, vmaxs)
     )
     mode_note = "  |  bilateral: left atlas divisions, right raw MIP" if bilateral else ""
+    position = (
+        f"bregma AP {bregma_mm:+.2f} mm" if spec.name == "coronal"
+        else f"{spec.normal} {bregma_mm:+.2f} mm {spec.offset_ref}"
+    )
+    # non-coronal: lift the title above the top orientation letter
+    title_pad = {} if spec.name == "coronal" else {"pad": 20}
     ax.set_title(
-        f"Atlas-space slab MIP  |  bregma AP {bregma_mm:+.2f} mm  |  slab {thickness_mm:.2f} mm{mode_note}",
-        color=fg, fontsize=11,
+        f"Atlas-space slab MIP  |  {position}  |  slab {thickness_mm:.2f} mm{mode_note}",
+        color=fg, fontsize=11, **title_pad,
     )
     ax.text(
         0.5, -0.04,
         (
-            f"orthogonal projection along atlas AP  |  pitch {pitch_um:g} um  "
+            f"orthogonal projection along atlas {spec.normal}  |  pitch {pitch_um:g} um  "
             f"atlas {n_dv}x{n_ap}x{n_ml} @ {atlas_res_um:g} um\n"
             f"{mapper_info}\n{channel_summary}"
         ),
         transform=ax.transAxes, ha="center", va="top", color="0.75",
         fontsize=7,
     )
+    _draw_orientation_labels(ax, spec.name, fontsize=10)
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
@@ -1942,6 +2151,7 @@ def render_bregma_mips(
     bregma_mm: list[float],
     thickness_mm: float,
     space: str = "atlas-band",
+    plane: str = "coronal",
     pitch_um: float = 5.0,
     cmaps: list[str] | str | None = None,
     boundary_color: str = "white",
@@ -1951,7 +2161,7 @@ def render_bregma_mips(
     boundary_min_area_mm2: float = 0.5,
     bilateral: bool = False,
     no_boundary: bool = False,
-    gamma: float = 1.0,
+    gamma: float | list[float] = 1.0,
     auto_symmetry: bool = False,
     ims_level: int = 0,
     ims_channel: int = 0,
@@ -1994,11 +2204,13 @@ def render_bregma_mips(
     region_csv: str | Path | None = None,
     channel_windows: list[tuple[float, float]] | None = None,
 ) -> dict[str, object]:
+    plane = resolve_plane(plane).name
     if space == "atlas-band":
         return render_atlas_band_mips(
             zarr_path=zarr_path,
             bregma_mm=bregma_mm,
             thickness_mm=thickness_mm,
+            plane=plane,
             cmaps=cmaps,
             transforms_dir=transforms_dir,
             atlas_image_path=atlas_image_path,
@@ -2040,6 +2252,7 @@ def render_bregma_mips(
             zarr_path=zarr_path,
             bregma_mm=bregma_mm,
             thickness_mm=thickness_mm,
+            plane=plane,
             pitch_um=pitch_um,
             cmaps=cmaps,
             transforms_dir=transforms_dir,
@@ -2061,6 +2274,12 @@ def render_bregma_mips(
             flip_ml=flip_ml,
             output_dir=output_dir,
             max_pixels=max_pixels,
+        )
+    if plane != "coronal":
+        raise ValueError(
+            f"--plane {plane} is supported with --space atlas-band and --space atlas only: "
+            "--space native cuts the slab on the sample's own AP axis from a manual bregma "
+            "anchor, which carries no midline or DV-level reference for the other planes."
         )
     if space != "native":
         raise ValueError(f"space must be 'atlas' or 'native', got {space}")
@@ -2346,6 +2565,7 @@ def render_atlas_space_mips(
     zarr_path: str | Path | list[str | Path],
     bregma_mm: list[float],
     thickness_mm: float,
+    plane: str = "coronal",
     pitch_um: float = 5.0,
     cmaps: list[str] | str | None = None,
     transforms_dir: str | Path | None = None,
@@ -2370,13 +2590,20 @@ def render_atlas_space_mips(
     tile_z: int = 32,
     tile_x: int = 256,
 ) -> dict[str, object]:
-    """Slab cut in atlas space, sampled back into native space, orthogonal AP MIP.
+    """Slab cut in atlas space, sampled back into native space, orthogonal MIP.
 
-    ``zarr_path`` accepts one signal zarr or several (comma-separated string or
-    list) for a false-color multi-channel composite; all channels must be zarrs
-    of the same sample (same registration outputs and shape), each drawn with
-    its own colormap from ``cmaps``.
+    The slab normal is the plane's atlas axis (``--plane``; AP for coronal) and
+    the MIP is the orthogonal projection along it. ``zarr_path`` accepts one
+    signal zarr or several (comma-separated string or list) for a false-color
+    multi-channel composite; all channels must be zarrs of the same sample (same
+    registration outputs and shape), each drawn with its own colormap from
+    ``cmaps``.
     """
+    plane = resolve_plane(plane).name
+    spec = PLANES[plane]
+    rows_axis, normal_axis, cols_axis = spec.axes
+    if bilateral and plane != "coronal":
+        raise ValueError("--bilateral splits at the ML midline and is coronal-only")
     if isinstance(zarr_path, str):
         zarr_paths = [Path(p.strip()) for p in zarr_path.split(",") if p.strip()]
     elif isinstance(zarr_path, Path):
@@ -2443,19 +2670,26 @@ def render_atlas_space_mips(
             thickness_mm=thickness_mm,
             pitch_um=pitch_um,
             atlas_shape_dv_ap_ml=atlas_shape,
+            plane=spec,
         )
         logger.info(
-            "Mapping %d coarse atlas planes (AP %s) through transforms...",
-            geometry.coarse_ap.size, list(geometry.coarse_ap),
+            "Mapping %d coarse atlas planes (%s %s) through transforms...",
+            geometry.coarse_normal.size, spec.normal, list(geometry.coarse_normal),
         )
-        coarse_ap_idx = geometry.coarse_ap.astype(np.float64)
-        dv_grid = np.arange(atlas_shape[0], dtype=np.float64)
-        ml_grid = np.arange(atlas_shape[2], dtype=np.float64)
-        c_dv, c_ap, c_ml = np.meshgrid(dv_grid, coarse_ap_idx, ml_grid, indexing="ij")
-        c_z, c_y, c_x = mapper.map(c_dv, c_ap, c_ml)
-        fine_z = interp_coarse_to_fine(c_z, coarse_ap=coarse_ap_idx, geometry=geometry)
-        fine_y = interp_coarse_to_fine(c_y, coarse_ap=coarse_ap_idx, geometry=geometry)
-        fine_x = interp_coarse_to_fine(c_x, coarse_ap=coarse_ap_idx, geometry=geometry)
+        # Coarse sampling grid in (rows, normal, cols) order -- what
+        # interp_coarse_to_fine expects -- then handed to the mapper in (DV, AP, ML) order.
+        row_g, normal_g, col_g = np.meshgrid(
+            np.arange(atlas_shape[rows_axis], dtype=np.float64),
+            geometry.coarse_normal.astype(np.float64),
+            np.arange(atlas_shape[cols_axis], dtype=np.float64),
+            indexing="ij",
+        )
+        coords: list[np.ndarray] = [None, None, None]  # type: ignore[list-item]
+        coords[rows_axis], coords[normal_axis], coords[cols_axis] = row_g, normal_g, col_g
+        c_z, c_y, c_x = mapper.map(coords[0], coords[1], coords[2])
+        fine_z = interp_coarse_to_fine(c_z, coarse_normal=geometry.coarse_normal, geometry=geometry)
+        fine_y = interp_coarse_to_fine(c_y, coarse_normal=geometry.coarse_normal, geometry=geometry)
+        fine_x = interp_coarse_to_fine(c_x, coarse_normal=geometry.coarse_normal, geometry=geometry)
         del c_z, c_y, c_x
         mips, sample_stats = sample_mip_from_native_coords(
             arrays, z=fine_z, y=fine_y, x=fine_x, tile_z=tile_z, tile_x=tile_x
@@ -2479,10 +2713,9 @@ def render_atlas_space_mips(
 
         boundary = None
         if atlas_label_volume is not None:
-            center_ap = int(np.clip(round(geometry.ap_center), 0, atlas_shape[1] - 1))
-            label_slice = np.asarray(atlas_label_volume[:, center_ap, :])
+            center_idx = int(np.clip(round(geometry.normal_center), 0, atlas_shape[normal_axis] - 1))
             boundary = label_boundary_lines_mm(
-                label_slice,
+                plane_label_slice(atlas_label_volume, spec, center_idx),
                 row_vox_um=atlas_res_um,
                 col_vox_um=atlas_res_um,
                 upsample=boundary_upsample,
@@ -2494,8 +2727,12 @@ def render_atlas_space_mips(
         if max_pixels > 0 and mips[0].shape[0] * mips[0].shape[1] > max_pixels * max_pixels:
             pool_factor = int(math.ceil(math.sqrt(mips[0].shape[0] * mips[0].shape[1]) / max_pixels))
         stem = "+".join(p.stem for p in zarr_paths)
+        position_tag = (
+            f"bregma{bregma:+.2f}mm" if plane == "coronal"
+            else f"{plane}_{spec.normal.lower()}{bregma:+.2f}mm"
+        )
         out_path = out_dir / (
-            f"{sample_dir.name}_{stem}_atlas_bregma{bregma:+.2f}mm_"
+            f"{sample_dir.name}_{stem}_atlas_{position_tag}_"
             f"thick{thickness_mm:.2f}mm_pitch{pitch_um:g}um_{boundary_style}"
             f"{'_bilateral' if bilateral else ''}.png"
         )
@@ -2519,13 +2756,17 @@ def render_atlas_space_mips(
             flip_dv=flip_dv,
             flip_ml=flip_ml,
             pool_factor=pool_factor,
+            plane=plane,
         )
-        outputs.append(
+        normal_key = f"atlas_{spec.normal.lower()}"
+        record: dict[str, object] = {"bregma_mm": bregma}
+        if plane != "coronal":
+            record["plane"] = plane
+        record.update(
             {
-                "bregma_mm": bregma,
-                "atlas_ap_center_index": round(geometry.ap_center, 1),
-                "atlas_ap_window": [round(float(geometry.ap.min()), 1), round(float(geometry.ap.max()), 1)],
-                "planes": int(geometry.ap.size),
+                f"{normal_key}_center_index": round(geometry.normal_center, 1),
+                f"{normal_key}_window": [round(float(geometry.normal.min()), 1), round(float(geometry.normal.max()), 1)],
+                "planes": int(geometry.normal.size),
                 "grid_rows_cols": [int(mips[0].shape[0]), int(mips[0].shape[1])],
                 "valid_sample_fraction": round(sample_stats["valid_fraction"], 4),
                 "tiles": int(sample_stats["tiles"]),
@@ -2536,9 +2777,10 @@ def render_atlas_space_mips(
                 "output": str(out_path),
             }
         )
+        outputs.append(record)
         logger.info("Rendered %s", out_path)
 
-    return {
+    result: dict[str, object] = {
         "zarr": [str(p) for p in zarr_paths],
         "space": "atlas",
         "shape_zyx": list(native_shape),
@@ -2551,6 +2793,9 @@ def render_atlas_space_mips(
         "label_check": mapper.label_check,
         "outputs": outputs,
     }
+    if plane != "coronal":
+        result["plane"] = plane
+    return result
 
 
 def _atlas_coronal_image(bregma_mm: float, atlas_label_path: str | Path | None) -> np.ndarray | None:
@@ -2572,6 +2817,7 @@ def render_atlas_band_mips(
     zarr_path: str | Path,
     bregma_mm: list[float],
     thickness_mm: float,
+    plane: str = "coronal",
     cmaps: list[str] | str | None = None,
     transforms_dir: str | Path | None = None,
     atlas_image_path: str | Path | None = None,
@@ -2603,7 +2849,7 @@ def render_atlas_band_mips(
     no_boundary: bool = False,
     region_csv: str | Path | None = None,
     channel_windows: list[tuple[float, float]] | None = None,
-    gamma: float = 1.0,
+    gamma: float | list[float] = 1.0,
     auto_symmetry: bool = False,
     ims_level: int = 0,
     ims_channel: int = 0,
@@ -2614,11 +2860,12 @@ def render_atlas_band_mips(
 
     Same slab definition as ``--space atlas`` (bregma-anchored in atlas space,
     boundary surfaces warped into native space), but the MIP maxes the native
-    voxels inside each pixel's own curved AP window: the output is exactly the
-    native voxel grid (no resampling) and only the slab's boundary surfaces go
-    through the transforms (~0.5M points instead of a fine-grid point cloud).
-    The projection direction is the native AP axis within the band -- a
-    first-order approximation of the atlas-orthogonal camera.
+    voxels inside each pixel's own curved window along the plane normal (AP for
+    coronal): the output is exactly the native voxel grid (no resampling) and
+    only the slab's boundary surfaces go through the transforms (~0.5M points
+    instead of a fine-grid point cloud). The projection direction is the native
+    normal axis within the band -- a first-order approximation of the
+    atlas-orthogonal camera.
 
     ``zarr_path`` accepts one signal zarr or several (comma-separated string or
     list) for a false-color multi-channel composite; all channels must be zarrs
@@ -2632,6 +2879,17 @@ def render_atlas_band_mips(
     region + children), traced from the atlas-space label slice at the slab
     center so they stay upright on the atlas grid.
     """
+    plane = resolve_plane(plane).name
+    spec = PLANES[plane]
+    rows_axis, normal_axis, cols_axis = spec.axes
+    coronal_only = [name for name, on in (
+        ("--split-atlas", split_atlas), ("--overlay-atlas", overlay_atlas), ("--auto-symmetry", auto_symmetry),
+    ) if on]
+    if coronal_only and plane != "coronal":
+        raise ValueError(
+            f"{' and '.join(coronal_only)} split or roll about the ML midline and are coronal-only; "
+            f"--plane {plane} supports the boundary overlays, --atlas-grid, --channel-windows and flips."
+        )
     zarr_paths = (
         [Path(p.strip()) for p in str(zarr_path).split(",") if p.strip()]
         if isinstance(zarr_path, str)
@@ -2709,54 +2967,57 @@ def render_atlas_band_mips(
         atlas_label_volume = tifffile.imread(str(atlas_label_path))
 
     out_dir = Path(output_dir) if output_dir else sample_dir / "visualization" / "bregma_mip"
-    n_dv_a, n_ap_a, _n_ml_a = atlas_shape
+    n_normal_a = atlas_shape[normal_axis]
     outputs: list[dict[str, object]] = []
     for bregma in bregma_mm:
-        ap_center = DEFAULT_BREGMA_DV_AP_ML[1] - bregma * 1000.0 / atlas_res_um
+        normal_center = plane_slab_center(spec, bregma, atlas_res_um=atlas_res_um)
         half_vox = thickness_mm * 1000.0 / 2.0 / atlas_res_um
-        if ap_center + half_vox < 0 or ap_center - half_vox > n_ap_a - 1:
+        if normal_center + half_vox < 0 or normal_center - half_vox > n_normal_a - 1:
             raise AnchorError(
-                f"Bregma {bregma:+.2f} mm maps to atlas AP index {ap_center:.1f}, "
-                f"outside 0..{n_ap_a - 1}"
+                f"Bregma {bregma:+.2f} mm maps to atlas {spec.normal} index {normal_center:.1f}, "
+                f"outside 0..{n_normal_a - 1}"
             )
         import time
 
         t0 = time.perf_counter()
         logger.info(
-            "Bregma %+.2f mm: warping boundary surfaces at atlas AP %.1f / %.1f",
-            bregma, ap_center - half_vox, ap_center + half_vox,
+            "Bregma %+.2f mm: warping boundary surfaces at atlas %s %.1f / %.1f",
+            bregma, spec.normal, normal_center - half_vox, normal_center + half_vox,
         )
-        y_a = _atlas_surface_y_field(
-            mapper, atlas_shape_dv_ap_ml=atlas_shape, ap_index=ap_center - half_vox,
+        n_a = plane_normal_field(
+            mapper, spec, atlas_shape_dv_ap_ml=atlas_shape, normal_index=normal_center - half_vox,
             native_shape_zyx=native_shape, subsample=height_subsample,
         )
-        y_b = _atlas_surface_y_field(
-            mapper, atlas_shape_dv_ap_ml=atlas_shape, ap_index=ap_center + half_vox,
+        n_b = plane_normal_field(
+            mapper, spec, atlas_shape_dv_ap_ml=atlas_shape, normal_index=normal_center + half_vox,
             native_shape_zyx=native_shape, subsample=height_subsample,
         )
         logger.info("boundary surfaces ready after %.1fs", time.perf_counter() - t0)
-        y_win_lo = np.fmin(y_a, y_b)
-        y_win_hi = np.fmax(y_a, y_b)
-        mips = band_mip_per_pixel(
-            arrays, y_win_lo=y_win_lo, y_win_hi=y_win_hi, dv_block=dv_block
+        win_lo = np.fmin(n_a, n_b)
+        win_hi = np.fmax(n_a, n_b)
+        del n_a, n_b
+        mips = band_mip_window_max(
+            arrays, win_lo=win_lo, win_hi=win_hi, plane=spec, row_block=dv_block
         )
 
         boundary = None
         atlas_lines = None
-        z_mid = x_mid = None
+        row_mid = col_mid = None
         if atlas_label_volume is not None or atlas_grid:
             t1 = time.perf_counter()
-            center_ap = int(np.clip(round(ap_center), 0, n_ap_a - 1))
+            center_idx = int(np.clip(round(normal_center), 0, n_normal_a - 1))
             if atlas_label_volume is not None:
                 atlas_lines = label_boundary_lines_mm(
-                    np.asarray(atlas_label_volume[:, center_ap, :]),
+                    plane_label_slice(atlas_label_volume, spec, center_idx),
                     row_vox_um=atlas_res_um,
                     col_vox_um=atlas_res_um,
                     smoothing=boundary_smooth,
                 )
-            z_mid, _y_mid, x_mid = _atlas_surface_grid(
-                mapper, atlas_shape_dv_ap_ml=atlas_shape, ap_index=float(center_ap)
+            surface = plane_surface_grid(
+                mapper, spec, atlas_shape_dv_ap_ml=atlas_shape, normal_index=float(center_idx)
             )
+            row_mid, col_mid = surface[rows_axis], surface[cols_axis]
+            del surface
             logger.info(
                 "mid-surface grid + atlas lines (%s) after %.1fs",
                 f"{len(atlas_lines)} paths" if atlas_lines else "none",
@@ -2764,20 +3025,22 @@ def render_atlas_band_mips(
             )
 
         mip = mips[0]
-        finite = np.isfinite(y_win_lo)
+        finite = np.isfinite(win_lo)
         if not finite.any():
             raise AnchorError(
                 f"Bregma {bregma:+.2f} mm: warped slab does not intersect the zarr grid"
             )
+        # voxel sizes indexed like the axes: (z, y, x) == (DV, AP, ML)
+        vox_zyx = (vox_dv, _vox_ap, vox_ml)
         grid_pitch_um = None
         if atlas_grid:
             grid_pitch_um = float(atlas_grid_pitch_um) if atlas_grid_pitch_um else float(vox_ml)
             t1 = time.perf_counter()
             mips = [
                 regrid_band_mip_to_atlas(
-                    m, z_mid, x_mid,
+                    m, row_mid, col_mid,
                     atlas_shape_dv_ap_ml=atlas_shape, atlas_res_um=atlas_res_um,
-                    pitch_um=grid_pitch_um,
+                    pitch_um=grid_pitch_um, plane=spec,
                 )
                 for m in mips
             ]
@@ -2790,15 +3053,16 @@ def render_atlas_band_mips(
             )
             boundary = atlas_lines  # already standard atlas-space mm
         else:
-            if ims_handles:
+            if ims_handles and rows_axis == 0:
                 # native frame from an ims level: restore true proportions
-                # (one pixel per anisotropic voxel squashes DV by dv/ml)
-                mips = [stretch_dv_to_isotropic(m, vox_dv, vox_ml) for m in mips]
+                # (one pixel per anisotropic voxel squashes DV by dv/col-voxel)
+                mips = [stretch_dv_to_isotropic(m, vox_dv, vox_zyx[cols_axis]) for m in mips]
                 mip = mips[0]
             if atlas_lines is not None:
-                boundary = _atlas_lines_to_native_mm(
-                    atlas_lines, z_mid, x_mid,
-                    atlas_res_um=atlas_res_um, vox_ml_um=vox_ml, vox_dv_um=vox_dv,
+                boundary = atlas_lines_to_native_mm(
+                    atlas_lines, row_mid, col_mid,
+                    plane=spec, atlas_res_um=atlas_res_um,
+                    row_vox_um=vox_zyx[rows_axis], col_vox_um=vox_zyx[cols_axis],
                 )
         boundary_groups = None
         group_colors = None
@@ -2814,17 +3078,17 @@ def render_atlas_band_mips(
                 boundary_region, region_csv=region_csv or DEFAULT_REGION_CSV
             )
             ids_union = np.array(sorted(set().union(*ids_map.values())), dtype=np.int64)
-            lab_lo = int(np.clip(round(ap_center - half_vox), 0, n_ap_a - 1))
-            lab_hi = int(np.clip(round(ap_center + half_vox), 0, n_ap_a - 1))
-            best_ap, best_n = int(np.clip(round(ap_center), 0, n_ap_a - 1)), -1
-            for ap in range(lab_lo, lab_hi + 1):
-                n_ = int(np.isin(np.asarray(atlas_label_volume[:, ap, :]), ids_union).sum())
+            lab_lo = int(np.clip(round(normal_center - half_vox), 0, n_normal_a - 1))
+            lab_hi = int(np.clip(round(normal_center + half_vox), 0, n_normal_a - 1))
+            best_idx, best_n = int(np.clip(round(normal_center), 0, n_normal_a - 1)), -1
+            for idx in range(lab_lo, lab_hi + 1):
+                n_ = int(np.isin(plane_label_slice(atlas_label_volume, spec, idx), ids_union).sum())
                 if n_ > best_n:
-                    best_ap, best_n = ap, n_
-            lab_plane = np.asarray(atlas_label_volume[:, best_ap, :])
+                    best_idx, best_n = idx, n_
+            lab_plane = plane_label_slice(atlas_label_volume, spec, best_idx)
             logger.info(
-                "boundary-region plane: atlas AP %d (%d subtree voxels in slab %d-%d)",
-                best_ap, best_n, lab_lo, lab_hi,
+                "boundary-region plane: atlas %s %d (%d subtree voxels in slab %d-%d)",
+                spec.normal, best_idx, best_n, lab_lo, lab_hi,
             )
             lines_by: dict[str, list[np.ndarray]] = {}
             for r in boundary_region:
@@ -2848,9 +3112,10 @@ def render_atlas_band_mips(
             mips = [np.clip(m - wmin, 0.0, None).astype(np.float32)
                     for m, (wmin, wmax) in zip(mips, channel_windows)]
             vmaxs = [wmax - wmin for wmin, wmax in channel_windows]
-            if gamma != 1.0:
-                mips = [((m / v) ** (1.0 / gamma) * v).astype(np.float32)
-                        for m, v in zip(mips, vmaxs)]
+            gammas = gamma if isinstance(gamma, (list, tuple)) else [gamma] * len(mips)
+            if any(g != 1.0 for g in gammas):
+                mips = [((m / v) ** (1.0 / g) * v).astype(np.float32)
+                        for m, v, g in zip(mips, vmaxs, gammas)]
             vmax_eff = vmaxs[-1]
             mip = _compose_rgb(mips, cmaps, vmaxs)
         elif len(mips) > 1:
@@ -2905,9 +3170,7 @@ def render_atlas_band_mips(
             from matplotlib import colors as _mcolors
             from scipy import ndimage as _ndi
 
-            lab_plane = np.asarray(
-                atlas_label_volume[:, int(np.clip(round(ap_center), 0, n_ap_a - 1)), :]
-            )
+            lab_plane = plane_label_slice(atlas_label_volume, spec, center_idx)
             if split_nucleus_merge:
                 id2group = _nucleus_group_map()
                 lut = np.arange(int(lab_plane.max()) + 1, dtype=np.int64)
@@ -2946,28 +3209,38 @@ def render_atlas_band_mips(
             mip = rgb
             boundary = None  # the lines are already composited into the image
         anchor = ApAnchor(
-            index=float(np.nanmean(0.5 * (y_win_lo + y_win_hi))),
+            index=float(np.nanmean(0.5 * (win_lo + win_hi))),
             anterior="low",
             source="atlas-band",
             label_check=mapper.label_check,
         )
+        stretched = bool(ims_handles) and not atlas_grid and rows_axis == 0
+        if grid_pitch_um:
+            meta_voxel = (grid_pitch_um, grid_pitch_um, grid_pitch_um)
+            meta_source = "atlas-grid %.1f um" % grid_pitch_um
+        elif stretched:
+            meta_voxel = (vox_zyx[cols_axis],) * 3
+            meta_source = (
+                f"{voxel_source}, {AXIS_NAMES_DV_AP_ML[rows_axis]} stretched to isotropic "
+                f"{vox_zyx[cols_axis]:g} um"
+            )
+        else:
+            # render_bregma_png reads [0] as the column and [2] as the row pixel size
+            meta_voxel = (vox_zyx[cols_axis], vox_zyx[normal_axis], vox_zyx[rows_axis])
+            meta_source = voxel_source
         meta = RenderMeta(
             bregma_mm=bregma,
             thickness_mm=thickness_mm,
             tilt_deg=0.0,
             anchor=anchor,
-            voxel_xyz_um=(grid_pitch_um, grid_pitch_um, grid_pitch_um) if grid_pitch_um else (
-                (vox_ml, vox_ml, vox_ml) if (ims_handles and not atlas_grid) else voxel
-            ),
-            voxel_source=("atlas-grid %.1f um" % grid_pitch_um) if grid_pitch_um else (
-                (f"{voxel_source}, DV stretched to isotropic {vox_ml:g} um")
-                if (ims_handles and not atlas_grid) else voxel_source
-            ),
-            ap_lo=int(np.nanmin(y_win_lo)),
-            ap_hi=int(np.nanmax(y_win_hi)),
+            voxel_xyz_um=meta_voxel,
+            voxel_source=meta_source,
+            ap_lo=int(np.nanmin(win_lo)),
+            ap_hi=int(np.nanmax(win_hi)),
             vmax=vmax_eff,
             zarr_path=zarr_path,
             level=0,
+            plane=plane,
         )
         # Full-scale render: canvas = image, one display pixel per native voxel
         # (max_pixels/pooling deliberately ignored in this mode).
@@ -2980,8 +3253,12 @@ def render_atlas_band_mips(
                 else "atlasband"
             )
         )
+        position_tag = (
+            f"bregma{bregma:+.2f}mm" if plane == "coronal"
+            else f"{plane}_{spec.normal.lower()}{bregma:+.2f}mm"
+        )
         out_path = out_dir / (
-            f"{sample_dir.name}_{stem}_bregma{bregma:+.2f}mm_"
+            f"{sample_dir.name}_{stem}_{position_tag}_"
             f"thick{thickness_mm:.2f}mm_{boundary_style}.png"
         )
         render_bregma_png(
@@ -3001,11 +3278,14 @@ def render_atlas_band_mips(
             boundary_group_linewidth=boundary_linewidth,
             boundary_group_style=boundary_style,
         )
-        outputs.append(
+        normal_key = spec.normal.lower()
+        record: dict[str, object] = {"bregma_mm": bregma}
+        if plane != "coronal":
+            record["plane"] = plane
+        record.update(
             {
-                "bregma_mm": bregma,
-                "atlas_ap_center_index": round(ap_center, 1),
-                "native_ap_window": [int(np.nanmin(y_win_lo)), int(np.nanmax(y_win_hi))],
+                f"atlas_{normal_key}_center_index": round(normal_center, 1),
+                f"native_{normal_key}_window": [int(np.nanmin(win_lo)), int(np.nanmax(win_hi))],
                 "valid_fraction": round(float(finite.mean()), 4),
                 "vmax": round(vmax_eff, 1),
                 "full_scale": True,
@@ -3015,11 +3295,12 @@ def render_atlas_band_mips(
                 "output": str(out_path),
             }
         )
+        outputs.append(record)
         logger.info("Rendered %s", out_path)
 
     for handle in ims_handles:
         handle.close()
-    return {
+    result: dict[str, object] = {
         "zarr": str(zarr_path),
         "space": "atlas-band",
         "shape_zyx": list(native_shape),
@@ -3031,11 +3312,21 @@ def render_atlas_band_mips(
         "ims_channel": int(ims_channel) if ims_handles else None,
         "outputs": outputs,
     }
+    if plane != "coronal":
+        result["plane"] = plane
+    return result
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+def parse_gamma(value: str) -> float | list[float]:
+    """Scalar (all channels) or comma list (per channel, in --cmap order)."""
+    if "," in value:
+        return [float(v) for v in value.split(",")]
+    return float(value)
 
 
 def parse_bregma_list(text: str) -> list[float]:
@@ -3048,12 +3339,20 @@ def parse_bregma_list(text: str) -> list[float]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Render coronal slab-MIP PNG screenshots of a brain Zarr at bregma AP "
+            "Render slab-MIP PNG screenshots of a brain Zarr at bregma-anchored atlas "
             "coordinates. Sample zarr axes are (z=DV, y=AP, x=ML). Default --space atlas "
             "cuts the slab in standard atlas space, maps it back to the native image "
             "through the stored registration transforms, and renders an orthogonal "
-            "camera MIP along the atlas AP axis."
+            "camera MIP along the slab normal (AP for the default coronal plane)."
         )
+    )
+    parser.add_argument(
+        "--plane", choices=("coronal", "sagittal", "horizontal"), default="coronal",
+        help="Imaging plane = slab normal, same axis contract as atlas_slice.py. coronal "
+             "(default): normal AP, rows DV, cols ML. sagittal: normal ML, rows DV (dorsal "
+             "up), cols AP (anterior on the left). horizontal: normal DV, rows AP (anterior "
+             "at the top), cols ML with the coronal columns' left/right direction. "
+             "--space atlas-band and atlas only",
     )
     parser.add_argument(
         "--zarr", required=True,
@@ -3102,16 +3401,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Per-MIP: sweep small rolls and keep the most left-right-symmetric view",
     )
     parser.add_argument(
-        "--gamma", type=float, default=1.0,
+        "--gamma", type=parse_gamma, default=1.0,
         help="Gamma applied to each windowed channel before composing "
              "(>1 brightens midtones; default 1.0 = off)",
     )
     parser.add_argument(
         "--bregma-mm", required=True, type=parse_bregma_list,
-        help="AP mm relative to bregma (anterior positive); comma list allowed",
+        help="Slab centre in mm relative to bregma along the plane's normal axis "
+             "(same convention as atlas_slice.py); comma list allowed. coronal: AP, "
+             "anterior positive. sagittal: ML from the atlas midline, 0 = midline, "
+             "positive toward the right of the coronal view. horizontal: DV from the "
+             "bregma DV level, 0 = bregma level, positive ventral",
     )
     parser.add_argument("--thickness-mm", required=True, type=float,
-                        help="Slab thickness along AP that the MIP covers")
+                        help="Slab thickness along the plane's normal that the MIP covers")
     parser.add_argument(
         "--space", choices=("atlas", "atlas-band", "native"), default="atlas-band",
         help="atlas-band: atlas-defined slab, native-voxel band MIP, optionally regridded "
@@ -3210,7 +3513,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="atlas-band only: draw the find_contours parcellation boundary "
                              "lines over the FULL raw signal image (no split; default off)")
     parser.add_argument("--dv-block", type=int, default=256,
-                        help="DV rows per band tile; match the zarr chunk depth (default 256)")
+                        help="Rows per band tile in the rendered plane (DV rows for coronal "
+                             "and sagittal); match the zarr chunk depth (default 256)")
     parser.add_argument(
         "--boundary-region", default="",
         help="Comma acronyms (e.g. DG,CA1): draw ONLY these regions' outlines "
@@ -3273,6 +3577,7 @@ def main(argv: list[str] | None = None) -> int:
             bregma_mm=args.bregma_mm,
             thickness_mm=args.thickness_mm,
             space=args.space,
+            plane=args.plane,
             pitch_um=args.pitch_um,
             cmaps=args.cmap or None,
             boundary_color=args.boundary_color,

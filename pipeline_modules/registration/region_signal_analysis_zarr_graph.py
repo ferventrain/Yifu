@@ -127,14 +127,108 @@ def parse_block_size(block_text):
     return parse_block_shape(block_text, allow_empty=True)
 
 
-def validate_zarr_inputs(mask_zarr, label_zarr, signal_zarr):
-    if mask_zarr.shape != label_zarr.shape or mask_zarr.shape != signal_zarr.shape:
+class _PaddedArrayView:
+    """Read-only zero-padded view of a Zarr array padded to ``target_shape``.
+
+    Slicing beyond the underlying array (the padded band) yields zeros; in-range
+    slices pass straight through. ``.shape`` and ``.chunks`` describe the padded
+    geometry, so block iteration sees one consistent grid. Imaris pads HDF5
+    tiles up to 128-voxel multiples (verified against the ImageSize attrs), so a
+    registered label built on the true ImageSize can be strictly smaller than a
+    signal Zarr streamed from the same IMS; the padded band is empty background.
+    """
+
+    def __init__(self, array, target_shape, name):
+        self._array = array
+        self._target_shape = tuple(int(v) for v in target_shape)
+        self._name = name
+
+    @property
+    def shape(self):
+        return self._target_shape
+
+    @property
+    def chunks(self):
+        inner = getattr(self._array, "chunks", None)
+        if inner is None:
+            return None
+        return tuple(
+            min(int(c), int(s)) for c, s in zip(inner[:3], self._target_shape)
+        )
+
+    @property
+    def dtype(self):
+        return self._array.dtype
+
+    def __getitem__(self, item):
+        if not isinstance(item, tuple):
+            item = (item,)
+        index = tuple(
+            slice(int(s.start), int(s.stop)) if isinstance(s, slice) else s
+            for s in item
+        )
+        starts = []
+        stops = []
+        for axis, sel in enumerate(index):
+            if isinstance(sel, slice):
+                starts.append(0 if sel.start is None else int(sel.start))
+                stops.append(self._target_shape[axis] if sel.stop is None else int(sel.stop))
+            else:
+                starts.append(int(sel))
+                stops.append(int(sel) + 1)
+        inner_shape = self._array.shape
+        inner_slice = tuple(
+            slice(starts[a], min(stops[a], int(inner_shape[a]))) for a in range(3)
+        )
+        out_shape = tuple(stops[a] - starts[a] for a in range(3))
+        inner = np.asarray(self._array[inner_slice])
+        if inner.shape == out_shape:
+            return inner
+        padded = np.zeros(out_shape, dtype=self._array.dtype)
+        keep = tuple(
+            slice(0, min(inner.shape[a], out_shape[a])) for a in range(3)
+        )
+        padded[keep] = inner[keep]
+        return padded
+
+
+def pad_array_to_shape(array, target_shape, name):
+    """Return ``array`` (padded with zeros to ``target_shape``) or raise.
+
+    Pads only when the array fits inside ``target_shape`` in every dimension;
+    anything larger would silently misalign the grids and still raises.
+    """
+    target_shape = tuple(int(v) for v in target_shape)
+    shape = tuple(int(v) for v in array.shape)
+    if shape == target_shape:
+        return array
+    if all(s <= t for s, t in zip(shape, target_shape)):
+        logger.info(
+            "Padding %s from %s to the signal grid %s (padded band is background)",
+            name,
+            shape,
+            target_shape,
+        )
+        return _PaddedArrayView(array, target_shape, name)
+    raise ValueError(
+        f"{name} shape {shape} does not fit inside the signal grid {target_shape}"
+    )
+
+
+def validate_zarr_inputs(mask_zarr, label_zarr, signal_zarr, hemisphere_zarr=None):
+    if signal_zarr.shape != mask_zarr.shape:
         raise ValueError(
-            f"Shape mismatch: mask={mask_zarr.shape}, label={label_zarr.shape}, signal={signal_zarr.shape}"
+            f"Shape mismatch: mask={mask_zarr.shape}, signal={signal_zarr.shape}"
+        )
+    label_zarr = pad_array_to_shape(label_zarr, mask_zarr.shape, "label zarr")
+    if hemisphere_zarr is not None:
+        hemisphere_zarr = pad_array_to_shape(
+            hemisphere_zarr, mask_zarr.shape, "hemisphere zarr"
         )
     if len(mask_zarr.shape) != 3:
         raise ValueError(f"Expected 3D arrays, got shape={mask_zarr.shape}")
     logger.info("volume shape=%s", mask_zarr.shape)
+    return label_zarr, hemisphere_zarr
 
 
 def choose_block_shape(mask_zarr, label_zarr, signal_zarr, requested_block_shape):
@@ -728,11 +822,20 @@ def init_pass1_worker(mask_zarr_path, label_zarr_path, signal_zarr_path, hemisph
     global WORKER_MASK_ZARR, WORKER_LABEL_ZARR, WORKER_SIGNAL_ZARR, WORKER_HEMISPHERE_ZARR, WORKER_DATASET_NAME
     WORKER_DATASET_NAME = dataset_name
     WORKER_MASK_ZARR = open_zarr_dataset(mask_zarr_path, dataset_name)
-    WORKER_LABEL_ZARR = open_zarr_dataset(label_zarr_path, dataset_name)
+    # Workers reopen from paths, so re-apply the same zero-padding the parent
+    # applied in validate_zarr_inputs (label/hemisphere smaller than the signal
+    # grid); otherwise multiprocess Pass 1 reads unpadded arrays of the wrong shape.
+    WORKER_LABEL_ZARR = pad_array_to_shape(
+        open_zarr_dataset(label_zarr_path, dataset_name), WORKER_MASK_ZARR.shape, "label zarr"
+    )
     WORKER_SIGNAL_ZARR = open_zarr_dataset(signal_zarr_path, dataset_name)
     WORKER_HEMISPHERE_ZARR = None
     if str(hemisphere_zarr_path).strip():
-        WORKER_HEMISPHERE_ZARR = open_zarr_dataset(hemisphere_zarr_path, dataset_name)
+        WORKER_HEMISPHERE_ZARR = pad_array_to_shape(
+            open_zarr_dataset(hemisphere_zarr_path, dataset_name),
+            WORKER_MASK_ZARR.shape,
+            "hemisphere zarr",
+        )
 
 
 def process_block_spec_worker(block_spec, foreground_mode, foreground_label):
@@ -1799,16 +1902,13 @@ def analyze_zarr_graph(
         voxel_volume_um3 = float(resolution_xyz[0] * resolution_xyz[1] * resolution_xyz[2])
         logger.info("Physical volume reporting enabled: voxel volume = %.6g um3", voxel_volume_um3)
     mask_zarr = open_zarr_dataset(mask_zarr_path, dataset_name)
-    label_zarr = open_zarr_dataset(label_zarr_path, dataset_name)
     signal_zarr = open_zarr_dataset(signal_zarr_path, dataset_name)
     hemisphere_zarr = None
     if str(hemisphere_zarr_path).strip():
         hemisphere_zarr = open_zarr_dataset(hemisphere_zarr_path, dataset_name)
-        if hemisphere_zarr.shape != mask_zarr.shape:
-            raise ValueError(
-                f"Hemisphere Zarr shape mismatch: hemisphere={hemisphere_zarr.shape}, mask={mask_zarr.shape}"
-            )
-    validate_zarr_inputs(mask_zarr, label_zarr, signal_zarr)
+    label_zarr, hemisphere_zarr = validate_zarr_inputs(
+        mask_zarr, open_zarr_dataset(label_zarr_path, dataset_name), signal_zarr, hemisphere_zarr
+    )
 
     block_shape = choose_block_shape(mask_zarr, label_zarr, signal_zarr, block_size)
     region_tree = load_region_tree(cfg_path)

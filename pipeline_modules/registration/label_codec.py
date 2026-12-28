@@ -86,3 +86,40 @@ def decode_label_codes(encoded_array: np.ndarray, label_id_lut: np.ndarray | Non
             f"min={int(rounded_codes.min())}, max={int(rounded_codes.max())}, lut_size={len(label_id_lut)}"
         )
     return label_id_lut[rounded_codes]
+
+
+def atlas_ids_matching(keywords, density_cfg_path, label_ids) -> np.ndarray:
+    """Atlas region ids whose CSV name contains any of ``keywords`` (case-insensitive).
+
+    Used to drop structures a sample does not have (e.g. an olfactory bulb
+    knocked off): ``registration.atlas_exclude_keywords``, e.g.
+    ``["olfactory bulb"]`` matches all ten main and accessory bulb regions
+    while leaving the bulbocerebellar tract alone. Only ids that occur in
+    ``label_ids`` (the ids of the annotation actually in use) are returned, so
+    a CSV that does not belong to the annotation cannot silently match. A
+    keyword that matches nothing raises: a typo must not pass as "excluded".
+    """
+    import csv
+    from pathlib import Path
+
+    wanted = [str(p).strip() for p in (keywords or []) if str(p).strip()]
+    if not wanted:
+        return np.empty(0, dtype=np.int64)
+    present = {int(v) for v in np.asarray(label_ids).ravel().tolist()}
+    lowered = [k.lower() for k in wanted]
+    names: dict[int, str] = {}
+    with open(Path(density_cfg_path), encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            try:
+                names[int(float(row["id"]))] = str(row.get("name") or "")
+            except (KeyError, TypeError, ValueError):
+                continue
+    hit = [i for i, name in names.items() if i in present and any(k in name.lower() for k in lowered)]
+    matched = sorted(hit)
+    missing = [k for k, low in zip(wanted, lowered) if not any(low in name.lower() for i, name in names.items() if i in present)]
+    if missing:
+        raise ValueError(
+            f"registration.atlas_exclude_keywords matched no region of this atlas annotation: {missing}. "
+            "Names come from the region CSV; check the spelling or the annotation version."
+        )
+    return np.asarray(matched, dtype=np.int64)

@@ -22,6 +22,7 @@
    汇报 = 结论 + 证据 + 下一步建议。
 10. **代提交先读懂**：提交/推送非本会话产生的改动前，逐文件读 diff 并确认理解（不向用户罗列）；
     发现改动会撤销已提交的较新决定（陈旧 revert）时，停下来问。
+11. **给用户的命令保持单行**：PowerShell 命令必须写成一行，不要用反引号 ` 续行——这个环境的 PowerShell 会把换行当作启动执行。多行块只可用于文档展示，并另附可直接复制的一行版本。
 
 ## 意图路由（开工先对号入座）
 
@@ -33,6 +34,7 @@
 | 做新程序 / 改工具 / 接新管线步骤 / 排查"结果不对"类症状 | 开发 | `.zcode/skills/yifu-develop/SKILL.md`（含症状排查、接线测试与测试纪律） |
 | Imaris / arivis / 其他宿主软件对接 | 互操作 | `.zcode/skills/yifu-develop/ims-arivis-integration.md` |
 | 项目分析（组合指标 / 出图 / 交付） | 分析 | `.zcode/skills/yifu-work/SKILL.md` + 该项目 `PROJECT.md` |
+| cFos 项目标准交付 / 补标准图 / 整理结果包 | 分析·标准交付 | `.zcode/skills/cfos-standard-delivery/SKILL.md` + `.zcode/skills/yifu-work/SKILL.md` + 项目 `PROJECT.md` |
 | 移动 / 删除 / 清理 / 归档数据 | 运维 | 只读取证 → 向用户提案 → 拍板后执行，不先动手 |
 
 拿不准属于哪条轨道时，先问一句再动。
@@ -51,6 +53,7 @@
    具体参数值需要时再读 template，不在本文重复维护（改参数只改 template 一处）。
    已证伪不采用：CC 度量 + 大迭代档（AIND 对照实验，形变过度）。
 5. 血管任务不套 cfos template（等血管 template 固化）。
+6. **cFos标准交付三件套（用户2026-12-28定稿，后更正矩阵版式）**：以后cFos标准交付必须同时有 ①全脑3D渲染三联图（no title，只有三视图+legend）②10个bregma位置热图 ③2×11区域3D热图组合图（上排xiong、下排ci，11个脑区横向排列）。细则、已验收样式、坐标/配色/轮廓参数、验收与踩坑见 `.zcode/skills/cfos-standard-delivery/SKILL.md`；出交付图前先读，不再凭印象造样式。
 
 ## PM（Pipeline Monitor）
 

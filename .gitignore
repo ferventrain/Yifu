@@ -52,6 +52,7 @@ package-lock.json
 !.zcode/skills/yifu-develop/
 !.zcode/skills/yifu-work/
 !.zcode/skills/vessel-roi-show/
+!.zcode/skills/cfos-standard-delivery/
 
 # Local one-off helper/run scripts never belong in the repo
 _*.py

@@ -152,6 +152,7 @@ def convert_hemisphere_from_transform(
     atlas_image=None,
     target_shape=None,
     flip_axes: Sequence[int] = (),
+    label_zyx=None,
 ) -> dict[str, Any]:
     """Preferred hemisphere method: paint the STANDARD-SPACE midline plane on
     the annotation and warp it with the exact transform that produced
@@ -163,6 +164,11 @@ def convert_hemisphere_from_transform(
     objects can be passed instead: transformlist=reg_result['fwdtransforms'],
     fixed_image=register_image, atlas_image=atlas_image,
     target_shape=original_shape, flip_axes=axes_from_flip(effective_flip_atlas).
+
+    ``label_zyx`` (optional): the registered atlas label on the same grid. The
+    hemisphere label is cleared wherever it is background, so atlas regions
+    excluded from the registration (``registration.atlas_exclude_keywords``)
+    do not survive in the left/right label.
     """
     import ants
 
@@ -221,6 +227,13 @@ def convert_hemisphere_from_transform(
     warped_zyx = np.transpose(np.asarray(warped.numpy(), dtype=np.uint8), (2, 1, 0))  # -> z,y,x
     if not np.any(warped_zyx > 0):
         raise RuntimeError("warped hemisphere volume is empty - transform/grid mismatch")
+    if label_zyx is not None:
+        label_zyx = np.asarray(label_zyx)
+        if label_zyx.shape != warped_zyx.shape:
+            raise ValueError(f"label shape {label_zyx.shape} differs from the warped hemisphere grid {warped_zyx.shape}")
+        cleared = int(((warped_zyx > 0) & (label_zyx == 0)).sum())
+        warped_zyx = np.where(label_zyx == 0, 0, warped_zyx)
+        logger.info("hemisphere label cleared on %d voxels that are background in the registered label", cleared)
 
     boundary = _upsample_hemi_and_write(
         warped_zyx, target_shape, output_zarr, flip_axes=flip_axes

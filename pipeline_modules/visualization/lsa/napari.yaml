@@ -1,0 +1,10 @@
+name: lsa-lightseekr-annotator
+display_name: LSA - Lightseekr Annotator
+contributions:
+  commands:
+    - id: lsa-lightseekr-annotator.open_launcher
+      title: LSA launcher
+      python_name: lsa:make_lsa_widget
+  widgets:
+    - command: lsa-lightseekr-annotator.open_launcher
+      display_name: Lightseekr Annotator (LSA)

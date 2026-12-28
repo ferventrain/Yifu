@@ -7,12 +7,15 @@ Usage (yifu env, repo root on sys.path):
       --resolution 3.5006,2.0,2.0 --out <out.mp4>
 """
 import argparse
+
 import numpy as np
 import zarr
 import pyvista as pv
 from skimage.measure import marching_cubes
 
-from pipeline_modules.visualization import render_vessels_pyvista as rv
+# roi_trio (same folder) adds the repo root to sys.path and holds the shared helpers.
+from roi_trio import load_branches_filtered, open_dataset0, raw_window  # noqa: E402
+from pipeline_modules.visualization import render_vessels_pyvista as rv  # noqa: E402
 
 
 def main():
@@ -30,6 +33,14 @@ def main():
     ap.add_argument("--window", type=int, default=2000)
     ap.add_argument("--tube_width", type=float, default=9.0)
     ap.add_argument("--branch_sphere_um", type=float, default=7.0)
+    ap.add_argument("--contrast", choices=("legacy", "auto"), default="legacy",
+                    help="raw window: legacy = voxel p50-p99.5; auto = clump-robust (see roi_trio.raw_window)")
+    ap.add_argument("--raw_lo", type=float, default=None, help="explicit raw window low (overrides --contrast)")
+    ap.add_argument("--raw_hi", type=float, default=None, help="explicit raw window high (overrides --contrast)")
+    ap.add_argument("--raw_gamma", type=float, default=None,
+                    help="display gamma >1 lifts dim signal; default 1, or auto with --contrast auto")
+    ap.add_argument("--min_component_um", type=float, default=0.0,
+                    help="drop skeleton components shorter than this total edge length (um); 0 keeps all")
     ap.add_argument("--mask_min_voxels", type=int, default=640,
                     help="drop mask components smaller than this (native voxels); 0 keeps everything")
     args = ap.parse_args()
@@ -68,27 +79,37 @@ def main():
     box_actors = []
 
     # ---- panel A: raw volume with true MIP blend ----
-    raw = zarr.open(args.image_zarr + "/0", mode="r")[sl].astype(np.uint16)
+    raw = open_dataset0(args.image_zarr)[sl].astype(np.uint16)
+    vgamma, clim = 1.0, None
+    if args.contrast == "legacy" and args.raw_lo is None and args.raw_hi is None and args.raw_gamma is None:
+        vlo, vhi = np.percentile(raw, [50, 99.5])
+    else:
+        vlo, vhi, vgamma = raw_window(raw.max(axis=0).astype(np.float32), args.contrast, args.raw_lo,
+                                      args.raw_hi, args.raw_gamma, tag=" (video, z-MIP)", vox=raw)
+    if vgamma != 1.0:   # vtk clim is linear -> bake the gamma into the volume, then use 0..1
+        vol = (np.clip((raw.astype(np.float32) - vlo) / max(vhi - vlo, 1e-6), 0.0, 1.0) ** (1.0 / vgamma))
+        clim = (0.0, 1.0)
+    else:
+        vol, clim = raw, (float(vlo), float(vhi))
     grid = pv.ImageData(dimensions=np.array(raw.shape[::-1]), spacing=tuple(RES[::-1]),
                         origin=tuple(off_um[::-1]))
-    grid.point_data["intensity"] = raw.ravel()  # C order (x fastest) — order="F" scrambles the volume
-    vlo, vhi = np.percentile(raw, [50, 99.5])
+    grid.point_data["intensity"] = vol.ravel()  # C order (x fastest) — order="F" scrambles the volume
     pA = pv.Plotter(off_screen=True, window_size=WINDOW)
     pA.set_background(background_color, top=background_color)
-    volA = pA.add_volume(grid, cmap="gray", clim=(float(vlo), float(vhi)))
+    volA = pA.add_volume(grid, cmap="gray", clim=clim)
     volA.mapper.SetBlendModeToMaximumIntensity()  # the only working MIP switch; mapper="maximum_intensity" doesn't exist
     box_actors.append(add_box(pA))
     print("panel A ready", flush=True)
 
     # ---- panel B: mask surface ----
-    mask = zarr.open(args.mask_zarr + "/0", mode="r")[sl] > 0
+    mask = open_dataset0(args.mask_zarr)[sl] > 0
     # drop small fragments (same padded-crop rule as roi_trio: components reaching the
     # padded border are kept, purely-local ones below the threshold are removed)
     from scipy import ndimage
     pad = 60
-    full_shape = zarr.open(args.mask_zarr + "/0", mode="r").shape
+    full_shape = open_dataset0(args.mask_zarr).shape
     psl = tuple(slice(max(s.start - pad, 0), min(s.stop + pad, n)) for s, n in zip(sl, full_shape))
-    padded = zarr.open(args.mask_zarr + "/0", mode="r")[psl] > 0
+    padded = open_dataset0(args.mask_zarr)[psl] > 0
     lab, n = ndimage.label(padded)
     sizes = np.bincount(lab.ravel())
     border = np.zeros(n + 1, dtype=bool)
@@ -114,7 +135,7 @@ def main():
     print("panel B ready", flush=True)
 
     # ---- panel C: vessels ----
-    branches, bps = rv.load_branches(args.swc_dir, max_files=0)
+    branches, bps = load_branches_filtered(args.swc_dir, args.min_component_um)
     lo_b, hi_b = lo3 - 1, hi3 + 1
     keep = [b for b in branches if ((b.points >= lo_b).all(axis=1) & (b.points <= hi_b).all(axis=1)).all()]
     clim = rv.diameter_clim(keep, clip_percentiles=(2.0, 98.0))
