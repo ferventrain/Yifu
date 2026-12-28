@@ -39,6 +39,20 @@ class TestRegistrationCfg:
         assert cfg.orientation_confidence_min == 0.02
         assert cfg.upsample_method == "nearest"
         assert cfg.chunk_size == 50
+        # Brain masking is strictly opt-in; no halo mode exists anymore.
+        assert cfg.brain_mask_source == "none"
+        assert cfg.brain_mask_erode == 1
+        assert cfg.brain_mask_force_recompute is False
+        assert cfg.brain_mask_model_path == ""
+
+    def test_brain_mask_source_is_explicit_and_legacy_halo_is_inert(self):
+        from pipeline_modules.registration.config import RegistrationCfg
+
+        assert RegistrationCfg(brain_mask_source="dl_fusion3").brain_mask_source == "dl_fusion3"
+        legacy = RegistrationCfg(brain_mask_source=" HALO ", halo_mask=True)
+        assert legacy.brain_mask_source == "none"
+        assert not hasattr(legacy, "halo_mask")
+        assert RegistrationCfg(brain_mask_source="").brain_mask_source == "none"
 
     def test_from_dict(self):
         from pipeline_modules.registration.config import RegistrationCfg

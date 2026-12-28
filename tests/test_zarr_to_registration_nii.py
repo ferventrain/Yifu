@@ -8,6 +8,7 @@ import pytest
 
 from pipeline_modules.preprocessing.zarr_to_registration_nii import (
     convert_zarr_to_registration_nii,
+    parse_args,
     parse_resolution_xyz,
     read_flip_atlas,
 )
@@ -39,6 +40,16 @@ def test_parse_resolution_xyz_rejects_bad_input():
         parse_resolution_xyz("1,2")
     with pytest.raises(ValueError):
         parse_resolution_xyz("1,0,3")
+
+
+def test_legacy_no_halo_mask_flag_is_removed():
+    """Masking is opt-in via --brain_mask; no halo/legacy mask switch may remain."""
+    parser = parse_args()
+    options = {option for action in parser._actions for option in action.option_strings}
+    assert "--no-halo_mask" not in options
+    assert "--halo_mask" not in options
+    assert "--brain_mask" in options
+    assert parser._option_string_actions["--brain_mask"].default is None
 
 
 def test_convert_rescales_and_matches_nifti_convention(tmp_path):

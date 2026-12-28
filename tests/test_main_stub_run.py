@@ -27,7 +27,7 @@ EXPECTED_COMMANDS = [
 ]
 
 
-def _build_stub_config(tmp_path: Path) -> Path:
+def _build_stub_config(tmp_path: Path, *, enable_brain_mask: bool = True) -> Path:
     template = json.loads(
         (REPO_ROOT / "config" / "config_cfos_template.json").read_text(encoding="utf-8-sig")
     )
@@ -37,8 +37,10 @@ def _build_stub_config(tmp_path: Path) -> Path:
     template["registration"]["atlas_path"] = str(tmp_path / "reference" / "atlas.tiff")
     template["registration"]["annotation_path"] = str(tmp_path / "reference" / "atlas_label.tiff")
     template["segmentation"]["cfos_unet"]["checkpoint_path"] = str(tmp_path / "models" / "best_model.pt")
-    # DL brain mask is now the only mask source (main.py step 1.0 always runs);
-    # the coarse registration Zarr below drives its wiring coverage.
+    # Brain masking is opt-in and OFF in the template. This wiring test explicitly
+    # enables it to cover step 1.0; the default-off path is tested separately.
+    if enable_brain_mask:
+        template["registration"]["brain_mask_source"] = "dl_fusion3"
 
     sample_dir = tmp_path / "SAMPLE_STUB"
     sample_dir.mkdir(parents=True)
@@ -107,6 +109,72 @@ def test_main_stub_run_traverses_all_steps(tmp_path: Path, capsys=None):
 
     # No completion markers are written in stub mode.
     assert not list(sample_dir.glob("*.done.json"))
+
+
+def test_brain_mask_is_off_by_default_without_explicit_opt_in(tmp_path: Path):
+    config_path = _build_stub_config(tmp_path, enable_brain_mask=False)
+    sample_dir = config_path.parent
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    assert "brain_mask_source" not in cfg["registration"]
+    assert "halo_mask" not in cfg["registration"]
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "main.py"),
+            "--config",
+            str(config_path),
+            "--sample_dir",
+            str(sample_dir),
+            "--stub",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"stub run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
+    summary_lines = [line for line in proc.stdout.splitlines() if line.startswith("STUB_SUMMARY ")]
+    assert summary_lines, "STUB_SUMMARY line missing"
+    commands = json.loads(summary_lines[-1][len("STUB_SUMMARY ") :])["commands"]
+    assert not any(str(c).startswith("1.0 ") for c in commands), "brain-mask inference must not run by default"
+    assert any(str(c).startswith("1.1 ") for c in commands), "registration still runs unmasked"
+    assert not (sample_dir / "ch0_brain_mask_dl.zarr").exists()
+    assert not (sample_dir / "ch0_downsample" / "brain_mask.nii.gz").exists()
+    assert "Registration brain mask" not in proc.stdout
+
+
+def test_legacy_halo_source_never_enables_brain_mask(tmp_path: Path):
+    """Old halo settings are inert: they must neither run the DL mask nor revive Otsu masking."""
+    config_path = _build_stub_config(tmp_path, enable_brain_mask=False)
+    sample_dir = config_path.parent
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    cfg["registration"]["brain_mask_source"] = "halo"
+    cfg["registration"]["halo_mask"] = True
+    config_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "main.py"),
+            "--config",
+            str(config_path),
+            "--sample_dir",
+            str(sample_dir),
+            "--stub",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"stub run failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
+    summary_lines = [line for line in proc.stdout.splitlines() if line.startswith("STUB_SUMMARY ")]
+    commands = json.loads(summary_lines[-1][len("STUB_SUMMARY ") :])["commands"]
+    assert not any(str(c).startswith("1.0 ") for c in commands), "legacy halo source must not enable a mask"
+    assert "Brain mask OFF" in proc.stdout
+    assert not (sample_dir / "ch0_brain_mask_dl.zarr").exists()
+    assert not (sample_dir / "ch0_downsample" / "brain_mask.nii.gz").exists()
 
 
 def test_skip_registration_bypasses_both_registration_steps(tmp_path: Path):

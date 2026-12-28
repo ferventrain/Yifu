@@ -62,9 +62,9 @@ class _ModelMixin:
             return data
         if not isinstance(data, Mapping):
             raise TypeError(f"{cls.__name__}.model_validate expects a mapping, got {type(data)!r}")
-        # Legacy keys removed from the pipeline (e.g. edge_signal_removal,
-        # halo_mask, brain_mask_source in old configs) are silently ignored so
-        # old sample configs still load.
+        # Removed legacy keys (e.g. edge_signal_removal in old configs) are
+        # silently ignored so old sample configs still load. Registration
+        # brain-mask options belong to RegistrationCfg, not this model.
         allowed = {f.name for f in fields(cls)}
         payload = {key: value for key, value in dict(data).items() if key in allowed}
         return cls(**payload)

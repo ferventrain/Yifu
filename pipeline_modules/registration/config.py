@@ -66,9 +66,10 @@ def _coerce_int_triplet(value: Any) -> tuple[int, int, int]:
 class RegistrationCfg(BaseModel):
     """Configuration for ANTs-based atlas ↔ sample registration.
 
-    ``extra="ignore"``: legacy keys removed from the pipeline (``halo_mask``,
-    ``brain_mask_source``, ``brain_mask_model_path`` …) are silently ignored so
-    old sample configs still load.
+    ``extra="ignore"``: removed legacy keys are silently ignored so old sample
+    configs still load. Brain masking is opt-in and OFF by default: the only
+    supported mask source is selected explicitly with
+    ``brain_mask_source="dl_fusion3"``. The old Otsu halo mask mode was removed.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
@@ -141,6 +142,23 @@ class RegistrationCfg(BaseModel):
     )
     upsample_method: str = Field("nearest", description="Interpolation for upsampling: nearest, linear, cubic, quintic")
     chunk_size: int = Field(50, ge=1, description="Chunk size (slices) for chunked label upsampling")
+    brain_mask_source: str = Field(
+        "none",
+        description=(
+            "Optional registration brain mask. OFF by default: 'none' (or an omitted key) disables masking. "
+            "Set exactly 'dl_fusion3' to explicitly opt in to the DL whole-brain mask. The old halo mask mode "
+            "was removed; legacy 'halo_mask' is ignored and any unsupported source value leaves masking off."
+        ),
+    )
+    brain_mask_erode: int = Field(
+        1, ge=0, description="Erosion voxels applied to the DL brain mask when brain_mask_source='dl_fusion3'"
+    )
+    brain_mask_force_recompute: bool = Field(
+        False, description="Explicitly recompute an existing DL brain mask even when its zarr exists"
+    )
+    brain_mask_model_path: str = Field(
+        "", description="Optional custom DL brain-mask model path; empty uses the bundled model"
+    )
     atlas_exclude_keywords: List[str] = Field(
         [],
         description=(
@@ -157,6 +175,12 @@ class RegistrationCfg(BaseModel):
         if len(v) != 3:
             raise ValueError(f"flip_atlas must have 3 entries [x, y, z], got {v!r}")
         return v
+
+    @field_validator("brain_mask_source", mode="before")
+    @classmethod
+    def _normalize_brain_mask_source(cls, v: Any) -> str:
+        text = str(v if v is not None else "none").strip().lower()
+        return "dl_fusion3" if text == "dl_fusion3" else "none"
 
     @field_validator("mode")
     @classmethod

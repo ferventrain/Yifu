@@ -328,23 +328,29 @@ def ensure_signal_zarr(sample_dir, signal_ch, signal_tiff_dir, zarr_cfg):
 
 
 def ensure_brain_mask_dl(sample_dir, reg_ch, reg_cfg):
-    """DL whole-brain mask (registration.brain_mask_source="dl_fusion3").
+    """Optional DL whole-brain mask; opt in explicitly, OFF by default.
 
     Runs the aind-brain-segmentation fusion3 model on ch{reg}_downsampled.zarr
-    and writes ch{reg}_brain_mask_dl.zarr on the same grid. The mask replaces
-    the Otsu halo mask inside zarr_to_registration_nii (NIfTI zeroing +
-    brain_mask.nii.gz for N4 and orientation preflight). Falls back to the
-    halo mask when the coarse Zarr is absent (legacy TIFF-branch samples).
+    and writes ch{reg}_brain_mask_dl.zarr on the same grid only when the
+    sample config explicitly sets registration.brain_mask_source="dl_fusion3".
+    With the default (missing or "none") registration runs unmasked, with no
+    mask zeroing and no brain_mask.nii.gz. The old Otsu halo mask mode has
+    been removed and is never used as a fallback.
     """
-    if reg_cfg.get("brain_mask_source", "halo") != "dl_fusion3":
+    source = str(reg_cfg.get("brain_mask_source", "none") or "none").strip().lower()
+    if source != "dl_fusion3":
+        if source not in ("none", "off", "false", "disabled"):
+            print_note(
+                f"Brain mask OFF: registration.brain_mask_source={source!r} is not supported; "
+                "only an explicit 'dl_fusion3' enables the DL brain mask (halo mask mode was removed)."
+            )
         return None
     reg_downsampled_zarr = sample_dir / f"ch{reg_ch}_downsampled.zarr"
     if not reg_downsampled_zarr.exists():
-        print_note(
-            f"brain_mask_source=dl_fusion3 but {reg_downsampled_zarr.name} is missing; "
-            "halo mask stays in charge."
+        raise FileNotFoundError(
+            f"registration.brain_mask_source='dl_fusion3' was explicitly requested, but "
+            f"{reg_downsampled_zarr} is missing; the DL brain mask is opt-in and has no halo fallback."
         )
-        return None
     mask_zarr = sample_dir / f"ch{reg_ch}_brain_mask_dl.zarr"
     model_name = Path(
         reg_cfg.get("brain_mask_model_path")
@@ -381,12 +387,11 @@ def ensure_brain_mask_dl(sample_dir, reg_ch, reg_cfg):
     return mask_zarr
 
 
-def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, halo_mask=True,
+def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res,
                                    brain_mask=None, brain_mask_erode=1):
     reg_downsample_dir = sample_dir / f"ch{reg_ch}_downsample"
     reg_nifti_path = reg_downsample_dir / "volume.nii.gz"
 
-    halo_flag = "" if halo_mask else " --no-halo_mask"
     brain_flag = ""
     if brain_mask:
         brain_flag = f' --brain_mask "{brain_mask}" --brain_mask_erode {int(brain_mask_erode)}'
@@ -415,14 +420,13 @@ def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, ha
             f'--output_nii "{reg_nifti_path}" '
             f'--input_resolution_xyz "{input_str}" '
             f'--target_resolution_xyz "{target_str}"'
-            f" --overwrite{halo_flag}{brain_flag}"
+            f" --overwrite{brain_flag}"
         )
         desc = "1.1 Downsample registration channel (from coarse Zarr)"
         source_input, payload = reg_downsampled_zarr, _brain_payload({
             "step": "registration_downsample",
             "variant": "coarse_zarr",
             "target_resolution_xyz": list(target_res),
-            "halo_mask": bool(halo_mask),
         })
     elif not reg_tiff_dir.exists() and reg_zarr_path.exists():
         input_str = ",".join(f"{float(value):.4f}" for value in input_res)
@@ -432,7 +436,7 @@ def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, ha
             f'--output_nii "{reg_nifti_path}" '
             f'--input_resolution_xyz "{input_str}" '
             f'--target_resolution_xyz "{target_str}"'
-            f" --overwrite{halo_flag}{brain_flag}"
+            f" --overwrite{brain_flag}"
         )
         desc = "1.1 Downsample registration channel (from Zarr)"
         source_input, payload = reg_zarr_path, _brain_payload({
@@ -440,7 +444,6 @@ def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, ha
             "variant": "zarr",
             "input_resolution_xyz": list(input_res),
             "target_resolution_xyz": list(target_res),
-            "halo_mask": bool(halo_mask),
         })
     else:
         try:
@@ -461,7 +464,6 @@ def ensure_registration_downsample(sample_dir, reg_ch, input_res, target_res, ha
             "variant": "tiff",
             "input_resolution_xyz": list(input_res),
             "target_resolution_xyz": list(target_res),
-            "halo_mask": bool(halo_mask),
         }
 
     complete, reason = _marker_check([reg_nifti_path], [source_input], payload, lambda: reg_nifti_path.exists())
@@ -1558,7 +1560,6 @@ def _run_pipeline(args, cfg, config_path, sample_dir):
             reg_ch,
             cfg["input"]["resolution_xyz"],
             preprocessing_cfg["downsample"]["target_resolution_xyz"],
-            halo_mask=bool(reg_cfg.get("halo_mask", True)),
             brain_mask=brain_mask_path,
             brain_mask_erode=int(reg_cfg.get("brain_mask_erode", 1)),
         )

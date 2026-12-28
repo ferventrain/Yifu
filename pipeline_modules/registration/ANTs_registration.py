@@ -396,8 +396,8 @@ class BidirectionalRegistration:
         # sample intensities get stretched to atlas-bright values). Opt in via
         # registration.histogram_matching=true.
         self.histogram_matching = bool(registration_config.get("histogram_matching", False))
-        # Restrict the affine/SyN metric to the halo brain_mask.nii.gz so the
-        # scattering halo cannot pull the deformation (opt-in via config).
+        # Restrict the affine/SyN metric to the optional brain_mask.nii.gz so
+        # extra-cerebral signal cannot pull the deformation (opt-in via config).
         self.mask_registration = bool(registration_config.get("mask_registration", False))
         # Cap sample intensities before registration (sparse-tracer recipe:
         # bright brainstem blobs dominate the MI metric and misalign SyN;
@@ -771,11 +771,11 @@ class BidirectionalRegistration:
         )
 
     def _load_registration_mask(self):
-        """Load the halo brain_mask.nii.gz on the registration grid.
+        """Load the optional brain_mask.nii.gz on the registration grid.
 
         Passed to ants.registration so the metric only sees in-brain voxels
         (same file the masked N4 uses). Returns None when absent — standalone
-        reg dirs without the halo_mask step keep the old unmasked behavior.
+        reg dirs without a brain mask keep the unmasked behavior.
         """
         mask_path = self.sample_dir / f"ch{self.register_channel}_downsample" / "brain_mask.nii.gz"
         if not mask_path.exists():
@@ -845,7 +845,7 @@ class BidirectionalRegistration:
             if self.mask_registration:
                 mask_img = self._load_registration_mask()
                 if mask_img is not None:
-                    # fixed = sample: mask cuts the halo out of every stage
+                    # fixed = sample: restrict the metric to brain-mask voxels
                     reg_kwargs['mask'] = mask_img
                     reg_kwargs['mask_all_stages'] = True
             reg_result = self._perform_registration(

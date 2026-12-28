@@ -7,12 +7,11 @@ convention (xyz transpose + unit affine — see the comment in
 ``convert_zarr_to_registration_nii``), so ANTs_registration can consume it in
 place of the TIFF-folder downsample.
 
-The DL brain mask (``pipeline_modules.segmentation.brain_mask_aind``) is the
-only mask source when used: ``--brain_mask`` zeroes everything outside the
-brain and is mirrored into ``brain_mask.nii.gz`` (N4 + orientation preflight
-consumers). Omitting ``--brain_mask`` runs unmasked (no zeroing, no
-brain_mask.nii.gz; ANTs falls back to unmasked behaviour). The old Otsu halo
-mask was removed.
+The optional DL brain mask (``pipeline_modules.segmentation.brain_mask_aind``)
+is the only supported mask source: when explicitly passed, ``--brain_mask``
+zeroes everything outside the brain and is mirrored into ``brain_mask.nii.gz``
+(N4 + orientation preflight consumers). Omitting ``--brain_mask`` runs
+unmasked: no zeroing, no brain_mask.nii.gz, and a stale one is removed.
 """
 from __future__ import annotations
 
@@ -353,16 +352,10 @@ def parse_args() -> argparse.Namespace:
         "(missing config or all-false = no flip)",
     )
     parser.add_argument("--json_logs", action="store_true", help="Emit NDJSON log records to stderr")
-    # Compat flags accepted for callers merged from the pre-cloud CLI; the cloud
-    # behaviour already matches their intent (outputs are always overwritten;
-    # halo masking no longer exists — unmasked unless --brain_mask is given).
+    # Compat flag accepted for callers merged from the pre-cloud CLI; the cloud
+    # behaviour already matches its intent: outputs are always overwritten.
+    # Masking is opt-in via --brain_mask only.
     parser.add_argument("--overwrite", action="store_true", help="(compat, no-op) output is always overwritten")
-    parser.add_argument(
-        "--no-halo_mask",
-        dest="no_halo_mask",
-        action="store_true",
-        help="(compat, no-op) legacy halo masking is removed; masking is opt-in via --brain_mask",
-    )
     return parser
 
 

@@ -9,7 +9,7 @@
       "Whole-brain production runs must avoid TIFF intermediates. Source data is Imaris .ims (hundreds of GB per file): stream it with ims_to_zarr instead of exporting TIFF folders.",
       "Preprocessing/enhancement (channel_subtraction, median_filter, clahe, tophat, rolling_ball, scattering_removal, surface_brightness_homogenize) is DISABLED by default in production configs: every preprocessing.*.apply=false. Thresholds then operate on raw stored intensities and stay comparable across samples and batches. Only enable a step for a diagnosed, sample-specific artifact.",
       "channel_subtraction is only for samples with a noticeable autofluorescence background; for those the background channel is read from <sample>/chX.zarr (SampleLayout), never from a TIFF folder.",
-      "The DL brain mask (pipeline_modules.segmentation.brain_mask_aind, main.py step 1.0) is the ONLY brain-mask source; the Otsu halo mask and edge_signal_removal were removed. Legacy config keys (registration.halo_mask, registration.brain_mask_source, preprocessing.edge_signal_removal) are silently ignored at config load (PreprocessingCfg filters unknown keys; RegistrationCfg uses extra='ignore') so old configs still run.",
+      "Brain masking is OPTIONAL and OFF by default. The DL brain mask (pipeline_modules.segmentation.brain_mask_aind, main.py step 1.0) is the only supported mask source and runs only when the sample config explicitly sets registration.brain_mask_source='dl_fusion3'; otherwise registration is unmasked. The old Otsu halo mask and edge_signal_removal were removed and legacy halo-mask keys in old configs are ignored (PreprocessingCfg filters unknown keys; RegistrationCfg uses extra='ignore') so old configs still run.",
       "main.py is TIFF-folder-native but skips steps whose outputs already exist: pre-create ch<signal>.zarr (ims_to_zarr), ch<reg>_downsample/volume.nii.gz (zarr_to_registration_nii) and sample_dir/original_shape.json (full-res z,y,x of the signal grid) to run it with zero TIFF folders.",
       "For the registration channel only a coarse pyramid level is needed: read it with ims_to_zarr --resolution_level N (level N is 2^N x downsampled per axis, e.g. level 2 = 4x per axis; MegaSpim 1.8/1.8/2.0 um native -> ~7.2/7.2/8.0 um) and rescale to 25 um with zarr_to_registration_nii; delete the coarse zarr afterwards. IMPORTANT: a coarse zarr made via plain --resolution_level does NOT carry ims_resolution_level/ims_stride_xyz attrs (only the --reg_channel path writes them), so downstream resolve_input_resolution_xyz silently falls back to native resolution and the 25 um nii comes out ~4x too small (atlas appears magnified). For registration inputs either use --reg_channel, or measure level0/level2 shapes from the ims HDF5 and write the exact attrs yourself.",
       "Deliverables are Zarr/Excel/PNG: keep segmentation.export_mask_tiff=false and registration.save_upsampled_label=false (the label TIFF is written only as a transient intermediate and removed after zarr conversion).",
@@ -77,7 +77,12 @@
         "compressor": {
           "type": "string",
           "default": "default",
-          "choices": ["default", "fast", "gzip", "none"],
+          "choices": [
+            "default",
+            "fast",
+            "gzip",
+            "none"
+          ],
           "description": "default = Blosc zstd + SHUFFLE (clevel 5), fast = lz4, gzip = legacy GZip (pair with gzip_level), none"
         },
         "gzip_level": {
@@ -110,11 +115,11 @@
       "id": "zarr_to_registration_nii",
       "function": "pipeline_modules.preprocessing.zarr_to_registration_nii.convert_zarr_to_registration_nii",
       "cli": "python -m pipeline_modules.preprocessing.zarr_to_registration_nii --input_zarr <chX_L2.zarr> --output_nii <sample>/ch0_downsample/volume.nii.gz --input_resolution_xyz 14.384,14.384,16 --target_resolution_xyz 25,25,25 --brain_mask <sample>/ch0_brain_mask_dl.zarr --brain_mask_erode 1 --config <sample>/config.json",
-      "description": "Rescale a (coarse pyramid level) Zarr to the registration spacing and write volume.nii.gz with the production registration NIfTI convention (xyz transpose + UNIT affine — same as preprocessing.downsample; the physical voxel size is recorded in original_shape.json instead of the header; NOT changed here), so ANTs_registration consumes it in place of the TIFF-folder downsample. The DL brain mask is the ONLY mask source: --brain_mask (optional; omit for unmasked registration — no zeroing, no brain_mask.nii.gz, a stale one is removed and ANTs falls back to unmasked behaviour) zeroes everything outside the brain before writing (so registration cannot inflate past the boundary into the scattering halo), is eroded on the registration grid (the former keep-largest-3D-component step was removed as a 0.7-threshold-era workaround; fuse_slab's per-slice size filter already drops strays), and is mirrored into brain_mask.nii.gz beside the volume (N4 + orientation preflight consumers). The old --halo_mask/--no-halo_mask Otsu logic was deleted. An existing volume.nii.gz (and side outputs) is OVERWRITTEN, never refused. Flipping is decided from the sample config: --config reads registration.flip_atlas, the 3-element [ML, AP, DV] booleans already used by ANTs_registration.py; each element flips the volume's numpy axis of the SAME index on this tool's (z, y, x) array — element 0 (ML) flips the stack axis z, element 1 (AP) flips y (identical to the removed --flip_y, which fixed upside-down-mounted xy planes), element 2 (DV) flips x. Evidence: registration/orientation.py::axes_from_flip maps flip[i] to numpy axis i and ANTs_registration._apply_atlas_flip flips the atlas array (index-aligned with the sample volume; the atlas label is later upsampled to the sample original_shape with the same axes, ANTs_registration.py L922); tests/test_registration.py::test_auto_orient_flips_atlas_and_writes_report shows AP=[false,true,false] flipping axis 1. No config / missing key / all-false -> no flip. Writes original_shape.json (full-res z,y,x + spacing + brain_mask stats + flip_atlas) beside the output; copy it to sample_dir/original_shape.json for ANTs label upsampling. Tested in tests/test_zarr_to_registration_nii.py.",
+      "description": "Rescale a (coarse pyramid level) Zarr to the registration spacing and write volume.nii.gz with the production registration NIfTI convention (xyz transpose + UNIT affine — same as preprocessing.downsample; the physical voxel size is recorded in original_shape.json instead of the header; NOT changed here), so ANTs_registration consumes it in place of the TIFF-folder downsample. The optional DL brain mask is the only supported mask source and is OFF by default: only when the sample config explicitly sets registration.brain_mask_source='dl_fusion3' does main.py pass --brain_mask; omitting it runs unmasked (no zeroing, no brain_mask.nii.gz, and a stale one is removed; ANTs runs unmasked). When supplied, --brain_mask zeroes everything outside the brain before writing, is eroded on the registration grid, and is mirrored into brain_mask.nii.gz beside the volume (N4 + orientation preflight consumers). An existing volume.nii.gz (and side outputs) is OVERWRITTEN, never refused. Flipping is decided from the sample config: --config reads registration.flip_atlas, the 3-element [ML, AP, DV] booleans already used by ANTs_registration.py; each element flips the volume's numpy axis of the SAME index on this tool's (z, y, x) array — element 0 (ML) flips the stack axis z, element 1 (AP) flips y (identical to the removed --flip_y, which fixed upside-down-mounted xy planes), element 2 (DV) flips x. Evidence: registration/orientation.py::axes_from_flip maps flip[i] to numpy axis i and ANTs_registration._apply_atlas_flip flips the atlas array (index-aligned with the sample volume; the atlas label is later upsampled to the sample original_shape with the same axes, ANTs_registration.py L922); tests/test_registration.py::test_auto_orient_flips_atlas_and_writes_report shows AP=[false,true,false] flipping axis 1. No config / missing key / all-false -> no flip. Writes original_shape.json (full-res z,y,x + spacing + brain_mask stats + flip_atlas) beside the output; copy it to sample_dir/original_shape.json for ANTs label upsampling. Tested in tests/test_zarr_to_registration_nii.py.",
       "prerequisites": [
         "Input Zarr with dataset '0' (commonly an ims pyramid level written by convert_ims_to_zarr)",
-        "DL brain-mask Zarr on the coarse grid (main.py step 1.0 via pipeline_modules.segmentation.brain_mask_aind); it is required — there is no halo/Otsu fallback anymore",
-        "registration.brain_mask_erode (default 1) controls the boundary erosion"
+        "Optional DL brain-mask Zarr on the coarse grid, used only when the sample config explicitly sets registration.brain_mask_source='dl_fusion3' (main.py step 1.0 via pipeline_modules.segmentation.brain_mask_aind); default OFF, no fallback mask source",
+        "registration.brain_mask_erode (default 1; used only when brain_mask_source='dl_fusion3') controls boundary erosion"
       ],
       "inputs": {
         "input_zarr": {
@@ -146,13 +151,13 @@
         },
         "brain_mask": {
           "type": "path",
-          "required": true,
-          "description": "Coarse-grid DL brain-mask Zarr (e.g. ch0_brain_mask_dl.zarr); the only mask source for the NIfTI zeroing and brain_mask.nii.gz"
+          "required": false,
+          "description": "Optional coarse-grid DL brain-mask Zarr (e.g. ch0_brain_mask_dl.zarr) passed only on explicit registration.brain_mask_source='dl_fusion3' opt-in; the only supported mask source for NIfTI zeroing and brain_mask.nii.gz. Omit for unmasked registration."
         },
         "brain_mask_erode": {
           "type": "int",
           "default": 1,
-          "description": "Voxels eroded off the mapped mask boundary (config registration.brain_mask_erode)"
+          "description": "Voxels eroded off the mapped mask boundary when a DL brain mask is supplied (config registration.brain_mask_erode; default 1)"
         },
         "config": {
           "type": "path|null",
@@ -183,10 +188,10 @@
         }
       },
       "error_cases": [
-        "FileNotFoundError: input Zarr missing or brain-mask Zarr missing (clear message, no silent fallback)",
+        "FileNotFoundError: input Zarr missing or an explicitly supplied brain-mask Zarr missing (clear message, no silent fallback)",
         "RuntimeError: Zarr store opens but its data is unreadable by this zarr build (suggests re-export via ims_to_zarr)",
         "ValueError: registration.flip_atlas present but not a 3-element list",
-        "Legacy keys registration.halo_mask / registration.brain_mask_source in old configs are silently ignored (the DL mask always runs)"
+        "Brain mask defaults OFF (registration.brain_mask_source omitted or 'none' → unmasked). Only an explicit 'dl_fusion3' enables the DL mask; legacy halo-mask keys are ignored and unsupported source values leave masking off."
       ]
     },
     {
@@ -392,7 +397,10 @@
         "method": {
           "type": "string",
           "default": "log_field",
-          "choices": ["log_field", "depth_profile"],
+          "choices": [
+            "log_field",
+            "depth_profile"
+          ],
           "description": "Equalisation method selector"
         },
         "input_dir": {
@@ -413,7 +421,10 @@
         "mode": {
           "type": "string",
           "default": "shading",
-          "choices": ["shading", "shell"],
+          "choices": [
+            "shading",
+            "shell"
+          ],
           "description": "log_field sub-mode"
         },
         "downsample": {
