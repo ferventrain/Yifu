@@ -137,3 +137,8 @@ cd /d S:\Yifu && "C:\Users\admin\micromamba\envs\yifu\python.exe" -m pipeline_mo
 - **预览点击快路径**：`_on_viewer_click` 和预览模式 slot spinner 改走 `_select_preview_slot`：只改 `_slot`、槽位显示、白框、Dice 条/参考按钮和位置小面板，并 `_save_ui_position`；不 `remove/add` 图像或 overlay 层、不重建 montage、不重读 raw/zarr、不重置 `dims.current_step`。**点击 cube 保持原 Z 切片**；切换 mode/换一批/换一个等重绘仍保存并恢复 current_step（clamp）。
 - **白框轻量化**：预览 montage 不再烘焙白边；改为顶层只读 Shapes 层 `DL 当前槽白框（只读）`（每个 Z 层一个白色 polygon），真实切换时只替换 32×4 个坐标，不改 75 MB 图像/预测 data。overlay 不再为 slot border 挖空；`_preview_pred_ready_slots` 供快路径判断当前预测就绪，不读磁盘。
 - 测试：新增 `test_v2_ui_preview_cube_click_is_lightweight_and_preserves_current_slice`（真实 `_on_viewer_click` 点击第2槽：slot 更新、Z=5 不变、图像/overlay/白框 layer 身份不变、白框 coordinates 更新）；调整 overlay 测试（预测不再被 border 挖孔）。完整套件 **84 passed in 210.77s**。
+
+### 2026-12-28 15:02：ch0 训练未收敛 → 增加每轮步数并开放参数
+- 现场：ch0 v0004（80 epoch、8 patch/ROI、lr3e-4）仍只在 5/9 个 ROI、每个 ROI 4–6/32 个 Z 层有标注；逐 epoch loss 在 0.07–0.12 振荡，不能稳定收敛。临时副本复现 80×8：epoch1/80 loss 0.121/0.095，最后10轮均值≈0.095，已标阳性 recall .75–.86、negSpec 1.0。
+- 参数对照（同一 ch0 标注、从 v0004 warm-start，临时副本）：`200 epochs ×8` 用时185s，末10轮均值≈.068，recall .83–.92；`120 epochs ×16` 用时234s，末10轮均值≈.083，recall .857–.946（最佳）；`lr1e-3, 100×8` loss均值≈.145、recall .768–.966、前景比3e-4高3–4倍且更抖，说明不是学习率太小。
+- 选择：默认改为 **epochs=120、patches_per_roi=16、lr=3e-4**（总更新步数 9600=5ROI×16×120，是原80×8=3200的3倍）。`高级` 中新增 `轮数 / 每ROI patch / 学习率` 输入（随本次训练生效并写入 meta）；`start_training`/`TrainingTask`/`train_version` 新增 `patches_per_roi` 透传参数，旧调用兼容。注意：loss 仍含 focal+Dice+Z平滑项，±0.02 的 epoch 波动正常；**5/9 ROI、每ROI仅4–6个激活层仍是数据覆盖不足**，参数只能改善收敛，不是替代补标。
