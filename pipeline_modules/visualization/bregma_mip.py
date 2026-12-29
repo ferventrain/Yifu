@@ -2642,6 +2642,7 @@ def render_atlas_band_mips(
                 )
                 for m in mips
             ]
+            mip = mips[0]  # the single-channel render must draw the regridded grid too
             logger.info(
                 "regridded band MIP onto atlas grid at %.1f um after %.1fs",
                 grid_pitch_um, time.perf_counter() - t1,
