@@ -1,0 +1,129 @@
+{
+  "version": "2026-12-29",
+  "status": "final accepted style for the SQ_25_2611_0575 cfos standard delivery",
+  "atlas": "allen_mouse_25um",
+  "ordering": {
+    "sample_order": ["first = xiong", "second = ci"],
+    "sample_seeds": {"xiong": 20261222, "ci": 20261223},
+    "heatmap_region_order": [
+      "Isocortex", "OLF", "HPF", "CTXsp", "Striatum", "Pallidum",
+      "TH", "HY", "MB", "HB", "CB"
+    ],
+    "region_display_names": {
+      "Isocortex": "Isocortex", "OLF": "Olfactory areas", "HPF": "Hippocampal formation",
+      "CTXsp": "Cortical subplate", "Striatum": "Striatum", "Pallidum": "Pallidum",
+      "TH": "Thalamus", "HY": "Hypothalamus", "MB": "Midbrain",
+      "HB": "Hindbrain", "CB": "Cerebellum"
+    },
+    "region_structure_ids": {
+      "Isocortex": 315, "OLF": 698, "HPF": 1089, "CTXsp": 703,
+      "Striatum": 477, "Pallidum": 803, "TH": 549, "HY": 1097,
+      "MB": 313, "HB": 1065, "CB": 512
+    },
+    "region_acronyms": {
+      "Isocortex": "Isocortex", "OLF": "OLF", "HPF": "HPF", "CTXsp": "CTXsp",
+      "Striatum": "STR", "Pallidum": "PAL", "TH": "TH", "HY": "HY",
+      "MB": "MB", "HB": "HB", "CB": "CB"
+    },
+    "bregma_mm_top_to_bottom": [2.57, 1.93, 0.97, -0.47, -2.03, -2.27, -3.07, -4.23, -5.63, -6.47]
+  },
+  "shared_style": {
+    "background": "#000000",
+    "atlas_region_contour_2d": "#EAF0F6",
+    "brain_outline_2d": "#FFFFFF",
+    "roi_outline_3d": "#C3CBD6",
+    "roi_outline_alpha": 0.18,
+    "font": "DejaVu Sans",
+    "density_colormap": "matplotlib standard 'magma', unmodified RGB, opaque positive volume",
+    "density_display_vmin_percent": 0.0,
+    "density_display_vmax_percent": 1.5,
+    "density_display_gamma_or_power": 1.0,
+    "density_sigma_um": 100.0,
+    "density_min_local_tissue_support_fraction": 0.05,
+    "density_units": "percent of local tissue volume",
+    "density_definition": "Gaussian_sigma(c-Fos-positive tissue volume inside the region or brain) / Gaussian_sigma(local tissue volume) * 100",
+    "signal_native_voxel_um3": 6.48,
+    "tissue_coarse_voxel_um3": 414.72,
+    "atlas_bin_um3": 15625.0
+  },
+  "01_wholebrain_3D_triptych": {
+    "renderer": "brainrender 2.1.20 helpers in pipeline_modules.visualization.render_points_brainrender (calling code is in scripts/)",
+    "source_view_size_px": [3200, 2400],
+    "views_left_to_right": ["top (superior, dorsal up)", "left (left lateral)", "bottom (inferior)"],
+    "output_px": [4800, 2000],
+    "dpi": 200,
+    "point_radius_um": 30.0,
+    "point_alpha": 0.98,
+    "point_resolution": 10,
+    "region_alpha": 0.14,
+    "shader_style": "glossy",
+    "light_intensity": 1.05,
+    "ambient": 0.24,
+    "screenshot_scale": 2,
+    "camera_fov_deg": 30.0,
+    "sampling": {
+      "fraction_of_root_signal_count": "1/50 (2%)",
+      "n_points": "round(root Signal Count / 50); representative xiong 35479, ci 33371",
+      "selection": "systematic probability-proportional-to-size over 25um atlas bins using cfos_atlas_count.tiff as weight; not uniform random, not evenly spaced over Signal Count; independent per sample",
+      "sub_bin_jitter_um": 8.75,
+      "group_assignment": "top-level division of each atlas bin in BrainGlobe allen_mouse_25um annotation; 10 grey-matter groups + Other"
+    },
+    "group_order": ["Isocortex (ISO)", "OLF", "HPF", "CTXsp", "CNU", "TH", "HY", "MB", "HB", "CB", "Other"],
+    "group_colors": {
+      "Isocortex (ISO)": "#A6D9F2", "OLF": "#E6D999", "HPF": "#73BFB2", "CTXsp": "#6659A6",
+      "CNU": "#B2B266", "TH": "#D98C99", "HY": "#A65980", "MB": "#4C9966",
+      "HB": "#BF73B2", "CB": "#E6E6E6", "Other": "#7F8794"
+    },
+    "legend_note": "These are the exact accepted lightened Tol-muted hexes. Do NOT substitute the uncustomised Tol-muted defaults or another palette.",
+    "legend_labels_shown": ["Isocortex (ISO)", "OLF", "HPF", "CTXsp", "CNU", "TH", "HY", "MB", "HB", "CB", "Other (fiber tracts + VS)"],
+    "text_allowed": "only the 11 legend labels; no title/subtitle/sample name/count/scale/footer",
+    "layout": {"canvas_inches": [24.0, 10.0], "dpi": 200, "panel_x": [0.02, 0.345, 0.67], "panel_width": 0.31, "panel_bottom": 0.365, "legend_bbox": [0.5, 0.095], "legend_ncol": 6, "legend_fontsize": 14.0}
+  },
+  "02_bregma_heatmaps_10positions": {
+    "main_px": [2550, 5450],
+    "main_pdf_pt": [1224.0, 2616.0],
+    "columns_left_to_right": ["xiong", "ci", "ci − xiong difference"],
+    "main_has_colorbar": false,
+    "color_scales_px": [2100, 600],
+    "color_scales_pdf_pt": [1008.0, 288.0],
+    "single_slice_px": [1720, 1236],
+    "density_colorbar": {"range_percent": [0.0, 1.5], "ticks": [0.0, 0.3, 0.6, 0.9, 1.2, 1.5], "label": "Local c-Fos density (% of local tissue volume)"},
+    "difference": {
+      "definition": "ci local density − xiong local density, percentage points",
+      "require_both_samples_valid": true,
+      "display_vmin_pp": -0.4,
+      "display_vmax_pp": 0.4,
+      "clip_outside": true,
+      "display_threshold_abs_pp": 0.2,
+      "threshold_comparison": "strictly greater than 0.20 pp; |Δ| <= 0.20 pp or invalid = black",
+      "negative_color": "cyan/blue = ci lower than xiong",
+      "positive_color": "red = ci higher than xiong",
+      "no_orange_or_yellow": true,
+      "colormap_name": "cfos_diff_cyan_red_threshold020",
+      "colormap_stops_norm0to1": [
+        [0.0, "#7DE3F4"], [0.035, "#31C7E8"], [0.09, "#13A8CF"], [0.15, "#0C70A8"],
+        [0.20, "#0A4E7D"], [0.249, "#07365B"], [0.25, "#000000"],
+        [0.75, "#000000"], [0.7501, "#5A0B0B"], [0.81, "#981014"], [0.87, "#CE1B1E"],
+        [0.92, "#F32B2F"], [0.97, "#FF4545"], [1.0, "#FF6666"]
+      ],
+      "colorbar_ticks": [-0.4, -0.2, 0.0, 0.2, 0.4],
+      "colorbar_note": "separate image right bar: black band at norm 0.25–0.75; label 'colour shown only for |Δ| > 0.20 pp; black = |Δ| ≤ 0.20 pp or invalid'; direction labels below ticks"
+    },
+    "contours": {"region_color": "#EAF0F6", "region_linewidth_pt": 1.15, "brain_outline_color": "#FFFFFF", "brain_outline_linewidth_pt": 1.80},
+    "bregma_index": {"method": "allen_mouse_25um default DEFAULT_BREGMA_INDEX=(DV18, AP216, ML228), 25um; AP_index=round(216 - mm*40)", "indices": [113, 139, 177, 235, 297, 307, 339, 385, 441, 475]},
+    "source_files": ["visualization/cfos_atlas_count.tiff", "visualization/tissue_atlas_count_4x.tiff"]
+  },
+  "03_region_3D_heatmap_matrix": {
+    "output_px": [5550, 780],
+    "pdf_pt": [2664.0, 374.4],
+    "rows_top_to_bottom": ["xiong", "ci"],
+    "columns_left_to_right": ["Isocortex", "Olfactory areas", "Hippocampal formation", "Cortical subplate", "Striatum", "Pallidum", "Thalamus", "Hypothalamus", "Midbrain", "Hindbrain", "Cerebellum"],
+    "cell_raw_px": [1800, 1350],
+    "camera": {"az_deg": 180.0, "el_deg": 0.0, "fov_deg": 30.0, "viewup_zyx": [0.0, -1.0, 0.0], "bounding_sphere_margin": 1.2, "projection": "perspective, straight anterior view, dorsal up, no oblique tilt"},
+    "volume": {"mode": "vedo MIP mode=1", "spacing_um": [25.0, 25.0, 25.0], "alpha_stops": [[0.0, 0.0], [1e-05, 1.0], [1.0, 1.0]], "normalization": "clip(density_percent/1.5,0,1)**1.0"},
+    "outline": {"source": "that region's own BrainGlobe mesh only; no whole-brain root mesh", "color": "#C3CBD6", "alpha": 0.18},
+    "shared_colorbar": {"orientation": "vertical, right of all 22 cells", "range_percent": [0.0, 1.5], "ticks": [0.0, 0.3, 0.6, 0.9, 1.2, 1.5], "label": "Local c-Fos density (% of local tissue volume)", "one_bar_for_both_rows": true},
+    "text_allowed": "11 region column labels + 2 sample row labels + the single shared colorbar ticks/label; no title/subtitle/other annotation/per-cell colorbar",
+    "layout": {"width_px": 5550, "height_px": 780, "left0": 220, "panel_w": 430, "gap": 14, "top0": 62, "row_gap": 12, "colorbar_x": 5220, "colorbar_w": 22, "colorbar_bottom": 61, "colorbar_h": 657, "row_font": 17.5, "col_font": 13.0, "dpi": 150}
+  }
+}

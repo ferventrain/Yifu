@@ -39,7 +39,7 @@ description: 用户要求跑分析、处理样本、出报告、查结果、操�
    `<analysis_root>/_active/<项目>/` 下，不进 repo；repo 程序按 CLI / capability_manifest 契约调用。
 3. **结果归一**：每个项目跑完，所有分析结果（Excel/图表/热图等）集合到该项目的单一结果文件夹
    （如 `<项目>/_reports/`），不散落在各样本目录。
-   cFos 项目的标准交付还必须按 `.zcode/skills/cfos-standard-delivery/SKILL.md` 同时包含全脑3D渲染三联图（无title，仅三视图+legend）、10个bregma位置热图、2×11区域3D热图组合图（两组横排成两行）三件套。
+   cFos 项目的标准交付还必须按 `.zcode/skills/cfos-standard-delivery/SKILL.md` 同时包含全脑3D渲染三联图（无title，仅三视图+legend）、10个bregma位置热图、2×11区域3D热图组合图（两组横排成两行）三件套；出图统一运行 skill 自带的 `scripts/run_standard_delivery.py`（不要用repo通用heatmap/volume_heatmap_3d程序）。
 4. **交付说明（README.txt + README.pdf）**：结果文件夹附一份**平实、直接**的说明，只写三类事实：
    ① 文件清单：每个文件/文件夹是什么内容；
    ② 表格字段：每个字段的含义、单位、计算口径（如 section = 两个分叉点/端点间的最大路径；

@@ -53,7 +53,7 @@
    具体参数值需要时再读 template，不在本文重复维护（改参数只改 template 一处）。
    已证伪不采用：CC 度量 + 大迭代档（AIND 对照实验，形变过度）。
 5. 血管任务不套 cfos template（等血管 template 固化）。
-6. **cFos标准交付三件套（用户2026-12-28定稿，后更正矩阵版式）**：以后cFos标准交付必须同时有 ①全脑3D渲染三联图（no title，只有三视图+legend）②10个bregma位置热图 ③2×11区域3D热图组合图（上排xiong、下排ci，11个脑区横向排列）。细则、已验收样式、坐标/配色/轮廓参数、验收与踩坑见 `.zcode/skills/cfos-standard-delivery/SKILL.md`；出交付图前先读，不再凭印象造样式。
+6. **cFos标准交付三件套（用户2026-12-28定稿，后更正矩阵版式）**：以后cFos标准交付必须同时有 ①全脑3D渲染三联图（no title，只有三视图+legend）②10个bregma位置热图 ③2×11区域3D热图组合图（上排xiong、下排ci，11个脑区横向排列）。**统一用 `.zcode/skills/cfos-standard-delivery/scripts/run_standard_delivery.py` 生成**（脚本已随skill入库；不要用repo通用heatmap/volume_heatmap_3d/bregma_mip程序，也不要用代表项目_archive里的旧副本）。细则、已验收样式、坐标/配色/轮廓参数、复现命令、输入与验收见 `.zcode/skills/cfos-standard-delivery/SKILL.md`；出交付图前先读，不再凭印象造样式。
 
 ## PM（Pipeline Monitor）
 

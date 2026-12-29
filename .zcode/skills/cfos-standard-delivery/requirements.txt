@@ -1,0 +1,16 @@
+# Versions verified on Windows for the 2026-12-28 cfos standard delivery.
+# Install into the Yifu/conda Python used to run run_standard_delivery.py.
+# (Binary rendering stack: brainrender/vedo/vtk must be mutually compatible.)
+numpy==2.4.6
+scipy==1.15.3
+tifffile==2026.3.3
+matplotlib==3.11.0
+Pillow==12.2.0
+openpyxl==3.1.5
+brainglobe-atlasapi==2.3.1
+brainrender==2.1.20
+vedo==2026.6.1
+vtk==9.6.2
+pydantic==2.13.4
+# Optional: only used for PDF text QA (verify_standard_figures.py skips that check if absent).
+pymupdf

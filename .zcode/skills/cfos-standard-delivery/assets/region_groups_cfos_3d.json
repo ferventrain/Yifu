@@ -1,0 +1,13 @@
+{
+  "Isocortex (ISO)": {"acronyms": ["Isocortex"], "color": "#A6D9F2", "description": "Isocortex (ISO); Tol muted blue"},
+  "OLF": {"acronyms": ["OLF"], "color": "#E6D999", "description": "Olfactory areas; Tol muted sand"},
+  "HPF": {"acronyms": ["HPF"], "color": "#73BFB2", "description": "Hippocampal formation; Tol muted teal"},
+  "CTXsp": {"acronyms": ["CTXsp"], "color": "#6659A6", "description": "Cortical subplate; Tol muted indigo"},
+  "CNU": {"acronyms": ["CNU"], "color": "#B2B266", "description": "Cerebral nuclei; Tol muted olive"},
+  "TH": {"acronyms": ["TH"], "color": "#D98C99", "description": "Thalamus; Tol muted rose"},
+  "HY": {"acronyms": ["HY"], "color": "#A65980", "description": "Hypothalamus; Tol muted wine"},
+  "MB": {"acronyms": ["MB"], "color": "#4C9966", "description": "Midbrain; Tol muted green"},
+  "HB": {"acronyms": ["HB"], "color": "#BF73B2", "description": "Hindbrain; Tol muted orchid"},
+  "CB": {"acronyms": ["CB"], "color": "#E6E6E6", "description": "Cerebellum; Tol muted pale grey"},
+  "Other": {"acronyms": ["fiber tracts", "VS"], "color": "#7F8794", "description": "Fiber tracts and ventricular systems; neutral slate grey"}
+}
