@@ -3046,7 +3046,7 @@ def render_atlas_band_mips(
             ]
             # mip was bound to the pre-regrid native-grid array; single-channel
             # rendering below must pick up the regridded array too.
-            mip = mips[0]
+            mip = mips[0]  # the single-channel render must draw the regridded grid too
             logger.info(
                 "regridded band MIP onto atlas grid at %.1f um after %.1fs",
                 grid_pitch_um, time.perf_counter() - t1,
