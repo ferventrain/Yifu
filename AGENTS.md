@@ -11,6 +11,7 @@
    （格式陷阱、宿主软件行为、设备口径等），主动问操作者要不要写进对应文档自己判断归属：
    开发方法论/背景 → `.zcode/skills/yifu-develop/SKILL.md`；ims/arivis 对接细节 →
    同目录 `ims-arivis-integration.md`；调用姿势 → `.zcode/skills/yifu-work/SKILL.md`；
+  Semi3D 手工配准操作与踩坑 → DSH 用户技能库 `~/.dsh/skills/semi3d/SKILL.md`；
    都不合适则问是否新建文档。写入的文档进仓库，随工作持续优化。
 7. **不乱放**：临时脚本和中间产物只进三个固定去处——项目文件夹 `<analysis_root>/_active/<项目>/`、
    样本级 `<样本>/Temp/`、仓库 `_tmp/`（gitignored）——绝不落仓库根、数据根、别的样本目录或随手新建的目录。
@@ -33,11 +34,14 @@
 | 跑样本 / 补跑 / 出报告 / 查结果 / 操作 PM | 调用 | 本文件 + 根 `capabilities.json`（按需再读模块 manifest） |
 | 做新程序 / 改工具 / 接新管线步骤 / 排查"结果不对"类症状 | 开发 | `.zcode/skills/yifu-develop/SKILL.md`（含症状排查、接线测试与测试纪律） |
 | Imaris / arivis / 其他宿主软件对接 | 互操作 | `.zcode/skills/yifu-develop/ims-arivis-integration.md` |
+| Semi3D 半自动/手动配准、contours/markers、warp image、配准 QC | 配准·宿主软件 | `~/.dsh/skills/semi3d/SKILL.md`（DSH 自动发现）+ 项目 `README` / `PROJECT.md` |
 | 项目分析（组合指标 / 出图 / 交付） | 分析 | `.zcode/skills/yifu-work/SKILL.md` + 该项目 `PROJECT.md` |
 | cFos 项目标准交付 / 补标准图 / 整理结果包 | 分析·标准交付 | `.zcode/skills/cfos-standard-delivery/SKILL.md` + `.zcode/skills/yifu-work/SKILL.md` + 项目 `PROJECT.md` |
 | 移动 / 删除 / 清理 / 归档数据 | 运维 | 只读取证 → 向用户提案 → 拍板后执行，不先动手 |
 
 拿不准属于哪条轨道时，先问一句再动。
+
+> DSH 自动加载的技能目录是用户 `~/.dsh/skills/` 和仓库 `.dsh/skills/`；`.zcode/skills/` 是旧 ZCode 目录，DSH 不会自动发现。
 
 ## cfos：config 与参数
 
